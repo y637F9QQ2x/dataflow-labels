@@ -42,6 +42,7 @@ __all__ = [
     "MAX_BASES",
     "MAX_BLOCKS",
     "MAX_DEREF_DEPTH",
+    "MAX_REACH_ENTRIES",
     "Reachability",
     "anchor_of",
     "deref_depth",
@@ -56,6 +57,13 @@ __all__ = [
 
 MAX_BLOCKS = 20_000
 """Functions with more basic blocks are treated flow-insensitively."""
+
+MAX_REACH_ENTRIES = 2_000_000
+"""Work budget of one :class:`Reachability`: the blocks its searches may visit and cache in total.
+
+When the next search could exceed it, the object turns flow-insensitive (see
+:attr:`Reachability.degraded`).
+"""
 
 MAX_BASES = 8
 """A variable that may point into more objects than this is treated as pointing nowhere known."""
@@ -113,16 +121,24 @@ class Reachability:
     jump to.  Without blocks (or with more than :data:`MAX_BLOCKS`) every
     instruction is assumed to reach every other one, which is the safe,
     flow-insensitive answer.
+
+    Each search caches the blocks reachable from one block.  The searches of
+    one object may visit at most :data:`MAX_REACH_ENTRIES` blocks in total:
+    when the next one could exceed that, the cache is dropped, ``exact``
+    turns False and ``degraded`` True, and every later answer is the
+    flow-insensitive one (an over-approximation, so labels are never lost).
     """
 
-    __slots__ = ("_starts", "_ends", "_successors", "_cache", "exact")
+    __slots__ = ("_starts", "_ends", "_successors", "_cache", "_spent", "exact", "degraded")
 
     def __init__(self, blocks: Iterable[tuple[int, int]] | None = None, successors: Iterable[Iterable[int]] | None = None) -> None:
         self._starts: list[int] = []
         self._ends: list[int] = []
         self._successors: list[tuple[int, ...]] = []
         self._cache: dict[int, frozenset[int]] = {}
+        self._spent = 0
         self.exact = False
+        self.degraded = False
         if blocks is None:
             return
         ranges = [tuple(item) for item in blocks]
@@ -159,11 +175,17 @@ class Reachability:
             return None
         return slot
 
-    def _after(self, block: int) -> frozenset[int]:
-        """Blocks reachable from the end of ``block`` (through at least one edge)."""
+    def _after(self, block: int) -> frozenset[int] | None:
+        """Blocks reachable from the end of ``block`` (through at least one edge); None once the budget is spent."""
         cached = self._cache.get(block)
         if cached is not None:
             return cached
+        if self._spent + len(self._successors) > MAX_REACH_ENTRIES:
+            # One more search could exceed the budget: answer flow-insensitively from now on.
+            self.exact = False
+            self.degraded = True
+            self._cache.clear()
+            return None
         seen: set[int] = set()
         queue = deque(self._successors[block])
         while queue:
@@ -173,6 +195,7 @@ class Reachability:
             seen.add(item)
             queue.extend(self._successors[item])
         result = frozenset(seen)
+        self._spent += len(result)
         self._cache[block] = result
         return result
 
@@ -182,7 +205,8 @@ class Reachability:
             return True
         if not 0 <= source < len(self._successors) or not 0 <= target < len(self._successors):
             return False
-        return target in self._after(source)
+        after = self._after(source)
+        return True if after is None else target in after
 
     def reaches(self, source: int, target: int) -> bool:
         """The instruction at index ``source`` may execute before the one at ``target``.
@@ -196,7 +220,8 @@ class Reachability:
             return source != target
         if first == second and source < target:
             return True
-        return second in self._after(first)
+        after = self._after(first)
+        return source != target if after is None else second in after
 
 
 def resolve_bases(

@@ -175,6 +175,25 @@ def test_unlabeled_arguments_produce_nothing():
     assert check_sinks({a: EMPTY}, [site(0x401010, "system", [a])], [SinkRule("system")]) == []
 
 
+def test_a_manual_sink_at_a_call_with_several_targets_alerts_once():
+    """An indirect call resolved to two targets is two call sites at one address with the same arguments."""
+    a = v("a")
+    labels = {a: LabelSet([NET])}
+    first = site(0x401010, "system", [a], callee=0x9000)
+    second = site(0x401010, "popen", [a], callee=0x9008)
+    manual = SinkRule("*", [0], "high", name="manual sink", address=0x401010)
+    alerts = check_sinks(labels, [second, first], [manual])
+    assert len(alerts) == 1 and alerts[0].site == min(first, second, key=lambda item: item.sort_key())
+    # Rules matched by name still alert at each matching site.
+    named = check_sinks(labels, [first, second], [SinkRule("system|popen", [0]), manual])
+    assert sorted(alert.site.callee_name for alert in named if alert.rule.address is None) == ["popen", "system"]
+    assert len([alert for alert in named if alert.rule.address is not None]) == 1
+    # The same address in another function (shared code) is another call.
+    elsewhere = CallSite(0x402000, 0x401010, 0x9000, "system", [[SSAVar(0x402000, "b", 1)]])
+    both = check_sinks({**labels, SSAVar(0x402000, "b", 1): LabelSet([NET])}, [first, second, elsewhere], [manual])
+    assert sorted(alert.site.func for alert in both) == [F, 0x402000]
+
+
 @pytest.mark.parametrize(
     "args",
     [

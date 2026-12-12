@@ -3,9 +3,11 @@
 A pattern is one or more ``|``-separated glob alternatives.  In a glob ``*``
 matches any run of characters (including none), ``?`` matches exactly one
 character and every other character matches itself, case-sensitively.  There
-are no character classes and no escapes, so matching never needs a regular
-expression: :func:`glob_match` runs in ``O(len(pattern) * len(name))`` time in
-the worst case and cannot backtrack catastrophically.
+are no character classes and no escapes.  :func:`glob_match` splits a glob at
+its ``*`` and matches the fixed-length pieces between them greedily, each at
+its leftmost occurrence (``str.find``, or a quantifier-free regular expression
+for pieces with ``?``), which is exact for fixed-length pieces: it never
+backtracks, and the searches run in C.
 
 Binary symbol names carry platform decorations (``__imp_recv``, ``recv@plt``,
 ``_recv``, ``recv@@GLIBC_2.2.5``, ``_Sleep@4``, ``j_recv``, ``KERNEL32!ReadFile``).
@@ -40,29 +42,69 @@ _PREFIXES = ("__imp__", "__imp_", "_imp__", "_imp_", "j_", "__isoc99_", "__isoc2
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 
 
+class _Piece:
+    """A fixed-length piece of a glob (no ``*``): literal text, or text with ``?`` wildcards."""
+
+    __slots__ = ("text", "length", "regex")
+
+    def __init__(self, text: str) -> None:
+        self.text = text
+        self.length = len(text)
+        self.regex = None
+        if "?" in text:
+            self.regex = re.compile("".join("." if char == "?" else re.escape(char) for char in text), re.DOTALL)
+
+    def at(self, name: str, start: int) -> bool:
+        """The piece matches ``name`` at ``start``."""
+        end = start + self.length
+        if start < 0 or end > len(name):
+            return False
+        if self.regex is None:
+            return name.startswith(self.text, start)
+        return self.regex.fullmatch(name, start, end) is not None
+
+    def find(self, name: str, start: int, end: int) -> int:
+        """Where the piece first matches inside ``name[start:end]`` (-1 when it does not)."""
+        if self.regex is None:
+            return name.find(self.text, start, end)
+        found = self.regex.search(name, start, end)
+        return -1 if found is None else found.start()
+
+
+class _Glob:
+    """One compiled glob alternative (see the module documentation)."""
+
+    __slots__ = ("_exact", "_first", "_last", "_middle")
+
+    def __init__(self, pattern: str) -> None:
+        if "*" not in pattern:
+            self._exact: _Piece | None = _Piece(pattern)
+            return
+        self._exact = None
+        pieces = pattern.split("*")
+        self._first = _Piece(pieces[0])
+        self._last = _Piece(pieces[-1])
+        self._middle = tuple(_Piece(piece) for piece in pieces[1:-1] if piece)
+
+    def match(self, name: str) -> bool:
+        if self._exact is not None:
+            return len(name) == self._exact.length and self._exact.at(name, 0)
+        first, last = self._first, self._last
+        end = len(name) - last.length
+        if end < first.length or not first.at(name, 0) or not last.at(name, end):
+            return False
+        position = first.length
+        for piece in self._middle:
+            found = piece.find(name, position, end)
+            if found < 0:
+                return False
+            position = found + piece.length
+        return True
+
+
 def glob_match(pattern: str, name: str) -> bool:
     """``name`` matches the glob ``pattern`` (``*`` and ``?`` wildcards only)."""
-    p = n = 0
-    star = -1
-    resume = 0
-    plen, nlen = len(pattern), len(name)
-    while n < nlen:
-        if p < plen and (pattern[p] == "?" or pattern[p] == name[n]) and pattern[p] != "*":
-            p += 1
-            n += 1
-        elif p < plen and pattern[p] == "*":
-            star = p
-            resume = n
-            p += 1
-        elif star >= 0:
-            p = star + 1
-            resume += 1
-            n = resume
-        else:
-            return False
-    while p < plen and pattern[p] == "*":
-        p += 1
-    return p == plen
+    return _Glob(pattern).match(name)
 
 
 def normalize_name(name: str) -> str:
@@ -124,7 +166,7 @@ def consumes_va_list(name: str) -> bool:
 class NamePattern:
     """A compiled function-name pattern (see the module documentation)."""
 
-    __slots__ = ("_text", "_alternatives")
+    __slots__ = ("_text", "_alternatives", "_globs")
 
     def __init__(self, text: str) -> None:
         if not isinstance(text, str):
@@ -149,6 +191,7 @@ class NamePattern:
                 alternatives.append(part)
         self._text = text
         self._alternatives = tuple(alternatives)
+        self._globs = tuple(_Glob(alternative) for alternative in alternatives)
 
     @property
     def text(self) -> str:
@@ -164,8 +207,8 @@ class NamePattern:
     def matches_any(self, candidates: tuple[str, ...]) -> bool:
         """Match pre-computed :func:`name_candidates` (faster when testing many patterns)."""
         for candidate in candidates:
-            for alternative in self._alternatives:
-                if glob_match(alternative, candidate):
+            for glob in self._globs:
+                if glob.match(candidate):
                     return True
         return False
 

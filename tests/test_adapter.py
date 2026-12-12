@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 import binaryninja as bn
@@ -9,10 +11,19 @@ from binaryninja import mediumlevelil as il
 
 from dataflow_labels import bn_adapter as adapter
 from dataflow_labels.core.analysis import PlannedAnnotation, analyze, build_snapshot, labeled_variables, plan_annotations
-from dataflow_labels.core.errors import ParseError
+from dataflow_labels.core.errors import DataflowError, ParseError
 from dataflow_labels.core.models import MEMORY_NAME, CallSite, Kind, SSAVar, memory_var
-from dataflow_labels.core.rules import ManualSource, default_rules
-from dataflow_labels.core.snapshot import Annotation, HighlightSpec, Snapshot
+from dataflow_labels.core.rules import (
+    MAX_MANUAL_BYTES,
+    MAX_MANUAL_SOURCES,
+    ManualSink,
+    ManualSource,
+    default_rules,
+    dump_manual_sinks,
+    dump_manual_sources,
+    parse_rules,
+)
+from dataflow_labels.core.snapshot import Annotation, HighlightSpec, Snapshot, annotation_size
 
 MAIN, HELPER = 0x401000, 0x401100
 RECV, SYSTEM, PRINTF = 0x403000, 0x403008, 0x403010
@@ -790,3 +801,300 @@ def test_hostile_objects_degrade_gracefully(bn):
 
     no_undo = NoUndoView()
     assert len(adapter.apply_annotations(no_undo, [PlannedAnnotation(1, 1, "c")])) == 1 and no_undo.text == "c"
+
+
+# ----------------------------------------------------------- annotation budget
+
+
+def test_the_annotation_budget_stops_the_plan_and_the_results_load_back(view):
+    program, _ = adapter.extract_program(view)
+    analysis = analyze(program, default_rules())
+    variables, variables_truncated = labeled_variables(analysis, limit=1000)
+    planned, _ = plan_annotations(analysis, variables)
+    full, cut = adapter.replace_annotations(view, (), planned)
+    assert not cut and len(full) == len(planned) >= 3
+    sizes = [annotation_size(item) for item in full]
+    assert adapter.clear_annotations(view, full) == len(full)
+    budget = sizes[0] + sizes[1] + sizes[2] - 1  # the third annotation does not fit
+    stored: list[Snapshot] = []
+
+    def store(annotations, truncated):
+        extra = {"annotations_truncated": truncated}
+        stored.append(adapter.store_snapshot(view, build_snapshot(analysis, variables, variables_truncated, annotations, extra)))
+
+    events = len(view.file.events)
+    applied, cut = adapter.replace_annotations(view, (), planned, max_bytes=budget, then=store)
+    assert cut and applied == full[:2]
+    assert [event for event, _ in view.file.events[events:]] == ["begin", "commit"]
+    loaded = adapter.load_snapshot(view)
+    assert loaded == stored[0] and loaded.annotations == applied and loaded.stat("annotations_truncated") is True
+    planned_addresses = {plan.address for plan in planned[2:]}
+    main, helper = view.get_function_at(MAIN), view.get_function_at(HELPER)
+    touched = set(main.comments) | set(main.highlights) | set(helper.highlights)
+    assert not touched & planned_addresses - {item.address for item in applied}
+    assert adapter.apply_annotations(view, planned, max_bytes=0) == ()
+
+
+def test_replace_annotations_reverts_everything_when_storing_fails(view):
+    program, _ = adapter.extract_program(view)
+    analysis = analyze(program, default_rules())
+    variables, _ = labeled_variables(analysis, limit=1000)
+    planned, _ = plan_annotations(analysis, variables, tags=True)
+    first, _ = adapter.replace_annotations(view, (), planned)
+    main = view.get_function_at(MAIN)
+    before = (dict(main.comments), dict(main.highlights), {key: [tag.data for tag in tags] for key, tags in main.tags.items()})
+
+    def fail(annotations, truncated):
+        raise RuntimeError("cannot store")
+
+    with pytest.raises(RuntimeError):
+        adapter.replace_annotations(view, first, planned[:1], then=fail)
+    after = (dict(main.comments), dict(main.highlights), {key: [tag.data for tag in tags] for key, tags in main.tags.items()})
+    assert after == before and view.file.events[-1][0] == "revert"
+
+
+# ----------------------------------------------------------- cancellation
+
+
+def test_cancel_is_polled_in_every_pass_over_a_large_function(monkeypatch):
+    bv = bn.BinaryView()
+    x = il.Variable("x")
+    bv.add_function(0x1000, "big", instructions=[il.set_var(s(x, i + 1), il.const(i), address=i) for i in range(20_000)])
+    calls = []
+
+    def cancelled() -> bool:
+        calls.append(1)
+        # The run's poll before the function and the collection loop's four (4096 .. 16384) say no.
+        return len(calls) > 5
+
+    counts = {"scan": 0, "instruction": 0}
+    scan, instruction = adapter._FunctionExtractor._scan, adapter._FunctionExtractor._instruction
+
+    def counting_scan(self, instr):
+        counts["scan"] += 1
+        return scan(self, instr)
+
+    def counting_instruction(self, instr):
+        counts["instruction"] += 1
+        return instruction(self, instr)
+
+    monkeypatch.setattr(adapter._FunctionExtractor, "_scan", counting_scan)
+    monkeypatch.setattr(adapter._FunctionExtractor, "_instruction", counting_instruction)
+    program, stats = adapter.extract_program(bv, cancelled=cancelled)
+    assert stats.cancelled and stats.functions == 0 and not program.defs
+    assert len(calls) == 6 and counts == {"scan": 4095, "instruction": 0}
+
+
+def test_polls_inside_try_blocks_are_not_swallowed():
+    """The per-instruction loops catch Exception; the poll sits outside that, so a cancel always ends the run."""
+    bv = bn.BinaryView()
+    x = il.Variable("x")
+    bv.add_function(0x1000, "big", instructions=[il.set_var(s(x, i + 1), il.const(i), address=i) for i in range(9000)])
+    for limit in range(1, 9):
+        calls = []
+
+        def cancelled() -> bool:
+            calls.append(1)
+            return len(calls) > limit
+
+        _, stats = adapter.extract_program(bv, cancelled=cancelled)
+        # 7 polls: before the function, then twice in each of the three passes over 9000 instructions
+        # (the finishing pass has no memory reads here).
+        assert stats.cancelled is (limit < 7) and len(calls) == min(limit + 1, 7), limit
+
+
+def _many_functions(count: int) -> bn.BinaryView:
+    bv = bn.BinaryView()
+    for address, name in ((RECV, "recv"), (SYSTEM, "system"), (PRINTF, "printf")):
+        bv.define_user_symbol(bn.Symbol(bn.SymbolType.ImportAddressSymbol, address, name))
+    for index in range(count):
+        target = (RECV, SYSTEM, PRINTF)[index % 3]
+        bv.add_function(0x10000 + 0x100 * index, f"f{index}", instructions=[il.call([], il.const_ptr(target), [], address=0x10000 + 0x100 * index)])
+    return bv
+
+
+def test_ranking_matches_each_name_against_the_rules_once():
+    bv = _many_functions(300)
+    seen: dict[str, int] = {}
+
+    def relevant(name: str) -> bool:
+        seen[name] = seen.get(name, 0) + 1
+        return name in ("recv", "system")
+
+    messages: list[str] = []
+    program, stats = adapter.extract_program(bv, adapter.ExtractOptions(max_functions=250, relevant=relevant), progress=messages.append)
+    assert seen and set(seen.values()) == {1}
+    assert {"recv", "system", "printf"} <= set(seen) and "f0" in seen
+    assert stats.over_limit == 50 and stats.functions == 250
+    assert stats.relevant_skipped == ()  # the 200 callers of recv and system come first
+    assert {f"f{index}" for index in range(300) if index % 3 != 2} <= {program.functions[start].name for start in program.functions}
+    assert [text for text in messages if not text.startswith("extracting")] == [
+        "resolving thunks 256/300",
+        "reading the call graph 256/300",
+        "ranking functions 256/300",
+    ]
+
+
+def test_ranking_can_be_cancelled_before_any_function_is_extracted(monkeypatch):
+    bv = _many_functions(300)
+    runs = []
+    monkeypatch.setattr(adapter._FunctionExtractor, "run", lambda self: runs.append(self.address))
+    calls = []
+
+    def cancelled() -> bool:
+        calls.append(1)
+        return True
+
+    program, stats = adapter.extract_program(bv, adapter.ExtractOptions(max_functions=250, relevant=lambda name: False), cancelled=cancelled)
+    assert stats.cancelled and runs == [] and len(calls) == 1
+    assert not program.defs and not program.functions and not program.call_sites
+    # Without a function limit the same view is extracted function by function.
+    _, stats = adapter.extract_program(bv, adapter.ExtractOptions(relevant=lambda name: False), cancelled=lambda: False)
+    assert not stats.cancelled and len(runs) == 300
+
+
+# ------------------------------------------------------------------- context
+
+
+@pytest.mark.parametrize(
+    ("path", "name"),
+    [
+        ("D:\\cases\\x86\\sample.exe", "sample.exe"),
+        ("/samples/linux/server", "server"),
+        ("D:/mixed\\style/both.bin", "both.bin"),
+        ("plain.bin", "plain.bin"),
+    ],
+)
+def test_binary_names_are_the_last_path_segment_on_every_os(view, path, name):
+    view.file.original_filename = path
+    context = adapter.binary_context(view)
+    assert context["name"] == name and context["path"] == path
+
+
+# ------------------------------------------------------------------ metadata
+
+
+def _same_size_sources(count: int) -> list[ManualSource]:
+    return [ManualSource(0x10000000 + index, "network", "arg", 1) for index in range(count)]
+
+
+def _same_size_sinks(count: int) -> list[ManualSink]:
+    return [ManualSink(0x10000000 + index, (1,), "high", "") for index in range(count)]
+
+
+@pytest.mark.parametrize(
+    ("make", "store", "load", "key", "dump"),
+    [
+        (_same_size_sources, adapter.store_manual_sources, adapter.load_manual_sources, adapter.MANUAL_KEY, dump_manual_sources),
+        (_same_size_sinks, adapter.store_manual_sinks, adapter.load_manual_sinks, adapter.MANUAL_SINKS_KEY, dump_manual_sinks),
+    ],
+)
+def test_manual_entries_are_stored_only_when_they_can_be_read_back(view, make, store, load, key, dump):
+    store(view, make(2))
+    previous = view.metadata[key]
+    with pytest.raises(DataflowError, match="remove some first"):
+        store(view, make(MAX_MANUAL_SOURCES))
+    assert view.metadata[key] == previous
+    # Entries of one size: the document grows by the same number of bytes per entry.
+    one, two = len(dump(make(1))), len(dump(make(2)))
+    per_entry = two - one
+    fitting = (MAX_MANUAL_BYTES - (one - per_entry)) // per_entry
+    with pytest.raises(DataflowError):
+        store(view, make(fitting + 1))  # one entry over the size the parser accepts
+    assert view.metadata[key] == previous
+    store(view, make(fitting))
+    assert len(view.metadata[key]) <= MAX_MANUAL_BYTES and load(view) == tuple(sorted(make(fitting)))
+
+
+def test_metadata_that_binary_ninja_cannot_read_is_a_parse_error(view, monkeypatch):
+    original = view.query_metadata
+
+    def query(key):
+        if key == adapter.SNAPSHOT_KEY:
+            raise RecursionError("nested too deeply")
+        if key == adapter.RULES_ORIGIN_KEY:
+            raise TypeError("unsupported metadata type")
+        return original(key)
+
+    monkeypatch.setattr(view, "query_metadata", query)
+    with pytest.raises(ParseError, match="RecursionError"):
+        adapter.load_snapshot(view)
+    assert adapter.load_rules_origin(view) == ""  # informational only
+    assert adapter.load_view_rules(view) is None
+
+
+def test_rules_origin_is_cut_before_it_is_cleaned(view):
+    view.store_metadata(adapter.RULES_ORIGIN_KEY, "a\x00b" + "x" * 50_000_000)
+    start = time.perf_counter()
+    origin = adapter.load_rules_origin(view)
+    assert len(origin) == 4096 and origin.startswith("a?b")
+    # Generous bound: catches a regex over the whole stored text again, not slow shared CI runners.
+    assert time.perf_counter() - start < 30.0
+
+
+# --------------------------------------------------------------------- intrinsics
+
+
+def test_rules_never_label_the_pointer_arguments_of_an_intrinsic():
+    """A memory intrinsic writes through its pointer (modelled separately); rules see no written memory there."""
+    bv = bn.BinaryView()
+    bv.define_user_symbol(bn.Symbol(bn.SymbolType.ImportAddressSymbol, RECV, "recv"))
+    ptr, a = il.Variable("ptr"), il.Variable("a")
+    bv.add_function(MAIN, "main", parameter_vars=[ptr], instructions=[
+        il.call([s(a, 1)], il.imported(RECV), [il.const(3), il.const(0), il.const(16), il.const(0)], address=0x401004),
+        il.intrinsic([], "__memcpy_u8", [r(ptr, 0), r(a, 1)], address=0x401008, dest_memory=2, src_memory=1),
+    ])
+    rules = parse_rules(
+        '{"version": 1, "labels": [{"name": "network"}], "sources": [{"function": "recv", "label": "network"}],'
+        ' "propagators": [{"function": "memcpy*", "from": [1], "to": [0]}]}'
+    )
+    program, _ = adapter.extract_program(bv, adapter.ExtractOptions(writes_args=rules.writer()))
+    site = next(site for site in program.call_sites if site.address == 0x401008)
+    assert site.callee_name == "__memcpy_u8" and site.writes == ((), ()) and site.written(0) == ()
+    analysis = analyze(program, rules)
+    assert not analysis.labels.get(V("ptr", 0))
+    written = M("<*ptr#0 after 0x401008>")
+    assert analysis.labels[written].names() == ("network",)  # the intrinsic's own write still carries a's labels
+
+
+# --------------------------------------------------------------------- inspection
+
+
+def test_inspection_examines_only_the_thunks_a_call_reaches(monkeypatch):
+    """inspect_address resolves thunks on demand: the same answers as a run, without examining every function."""
+    bv = bn.BinaryView()
+    for address, name in ((RECV, "recv"), (SYSTEM, "system")):
+        bv.define_user_symbol(bn.Symbol(bn.SymbolType.ImportAddressSymbol, address, name))
+    bv.add_function(0x402000, "j_recv", instructions=[il.tailcall([], il.imported(RECV), [], address=0x402000)])
+    bv.add_function(0x402100, "j_j_recv", instructions=[il.tailcall([], il.const_ptr(0x402000), [], address=0x402100)])
+    bv.add_function(0x402200, "j_system", instructions=[il.tailcall([], il.imported(SYSTEM), [], address=0x402200)])
+    for index in range(40):
+        bv.add_function(0x410000 + 0x100 * index, f"unrelated{index}", instructions=[il.tailcall([], il.imported(SYSTEM), [], address=0x410000 + 0x100 * index)])
+    a, b = il.Variable("a"), il.Variable("b")
+    bv.user_call_targets[0x401008] = [0x402200]
+    fp = il.Variable("fp")
+    bv.add_function(MAIN, "main", parameter_vars=[fp], instructions=[
+        il.call([], il.const_ptr(0x402100), [il.address_of(a), il.address_of(b), il.const(16), il.const(0)], address=0x401004),
+        il.call([], r(fp, 0), [il.address_of(b)], address=0x401008),
+    ])
+    rules = default_rules()
+    options = adapter.ExtractOptions(writes_args=rules.writer())
+    program, stats = adapter.extract_program(bv, options)
+    assert stats.thunks == 43
+    examined = []
+    target = adapter._thunk_target
+
+    def counting(ctx, func):
+        examined.append(adapter._start(func))
+        return target(ctx, func)
+
+    monkeypatch.setattr(adapter, "_thunk_target", counting)
+    names = []
+    for address in (0x401004, 0x401008):
+        (info,) = adapter.inspect_address(bv, address, options)
+        sites = [site for site in program.call_sites if site.address == address and site.is_call]
+        assert info.callee_name == sites[0].callee_name and info.call_arguments == len(sites[0].args)
+        assert set(info.defined) == {var for site in sites for group in site.writes for var in group}
+        names.append(info.callee_name)
+    assert names == ["recv", "system"]  # through the chain j_j_recv -> j_recv, and through a user call target
+    assert set(examined) <= {0x402000, 0x402100, 0x402200} and len(examined) < 10

@@ -73,6 +73,63 @@ def test_glob_has_no_catastrophic_backtracking():
     assert time.perf_counter() - start < 30.0
 
 
+def _old_glob_match(pattern: str, name: str) -> bool:
+    """glob_match of 1.0.0 (a character loop with one backtracking point): the oracle for the segment matcher."""
+    p = n = 0
+    star = -1
+    resume = 0
+    plen, nlen = len(pattern), len(name)
+    while n < nlen:
+        if p < plen and (pattern[p] == "?" or pattern[p] == name[n]) and pattern[p] != "*":
+            p += 1
+            n += 1
+        elif p < plen and pattern[p] == "*":
+            star = p
+            resume = n
+            p += 1
+        elif star >= 0:
+            p = star + 1
+            resume += 1
+            n = resume
+        else:
+            return False
+    while p < plen and pattern[p] == "*":
+        p += 1
+    return p == plen
+
+
+def test_segment_matching_agrees_with_the_old_matcher():
+    rng = random.Random(7)
+    for _ in range(20_000):
+        pattern = "".join(rng.choice("ab*?") for _ in range(rng.randrange(0, 10)))
+        name = "".join(rng.choice("ab*?.") for _ in range(rng.randrange(0, 12)))
+        assert glob_match(pattern, name) == _old_glob_match(pattern, name), (pattern, name)
+        compiled = NamePattern(pattern.replace("|", "") or "x")
+        assert compiled.matches_any((name,)) == any(_old_glob_match(alt, name) for alt in compiled.alternatives)
+
+
+def test_segment_matching_handles_regex_metacharacters_literally():
+    assert glob_match("a.b*", "a.bc") and not glob_match("a.b*", "axbc")
+    assert glob_match("operator()?*", "operator()(int)") and glob_match("(*)", "(x)")
+    assert glob_match("a?c", "a\nc") and glob_match("?", "\n") and not glob_match("??", "\n")
+    assert glob_match("x+*$", "x+abc$") and not glob_match("x+*$", "xx")
+
+
+def test_hostile_alternatives_are_matched_in_linear_time():
+    """A 256-character '*a*a*...*b' alternative against 1024 'a's (about 262k steps per name in 1.0.0)."""
+    hostile = "*a" * 127 + "*b"
+    assert len(hostile) == 256
+    pattern = NamePattern("|".join([hostile[:-1] + "c", "*a" * 126 + "*?b", hostile]))
+    names = ["a" * 1024, "a" * 1023 + "c", "ab" * 512]
+    start = time.perf_counter()
+    for _ in range(50):
+        assert not pattern.matches(names[0])
+        assert pattern.matches(names[1])
+        assert pattern.matches(names[2])
+    # Generous bound: catches algorithmic regressions, not slow shared CI runners.
+    assert time.perf_counter() - start < 30.0
+
+
 @pytest.mark.parametrize(
     ("raw", "normalized"),
     [

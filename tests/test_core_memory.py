@@ -187,3 +187,66 @@ def test_block_level_reachability():
     assert not reach.block_reaches(1, 2) and not reach.block_reaches(2, 2) and not reach.block_reaches(3, 0)
     assert not reach.block_reaches(0, 9) and not reach.block_reaches(-1, 0)
     assert Reachability().block_reaches(5, 7)  # flow-insensitive: everything may reach everything
+    assert not reach.degraded
+
+
+def _ring(count: int, size: int = 2) -> tuple[list[tuple[int, int]], list[list[int]]]:
+    """``count`` blocks in one loop (a flattened control flow): every block reaches every block."""
+    blocks = [(index * size, (index + 1) * size) for index in range(count)]
+    successors = [[(index + 1) % count] for index in range(count)]
+    return blocks, successors
+
+
+def test_reachability_work_is_bounded_on_a_large_loop(monkeypatch):
+    """Each search of a 5000-block ring caches 5000 blocks; the budget stops the searches, never the answers."""
+    monkeypatch.setattr(memory, "MAX_REACH_ENTRIES", 20_000)
+    blocks, successors = _ring(5000)
+    reach = Reachability(blocks, successors)
+    answers = []
+    for block in range(5000):
+        source, target = blocks[block][0], blocks[(block + 2500) % 5000][0]
+        answers.append((reach.exact, reach.reaches(source, target), reach.reaches(target, source)))
+        cached = sum(len(value) for value in reach._cache.values())
+        assert cached <= 20_000 and reach._spent <= 20_000
+    assert reach.degraded and not reach.exact and reach._cache == {}
+    # Before the budget ran out the answers were exact (a ring reaches everything); after it, flow-insensitive.
+    assert all(forward and backward for _, forward, backward in answers)
+    exact_answers = sum(1 for exact, _, _ in answers if exact)
+    assert 0 < exact_answers < 5000
+    assert reach.reaches(1, 1) is False and reach.reaches(0, 1) and reach.block_reaches(3, 3)
+    assert reach.block_of(0) is None
+
+
+def test_reachability_budget_keeps_answers_sound_on_random_graphs(monkeypatch):
+    """Answers given before degradation match the exact ones; afterwards they are the flow-insensitive ones.
+
+    Flow-insensitively every instruction reaches every other one (as for a
+    function with more than MAX_BLOCKS blocks), so no flow between distinct
+    instructions is lost.
+    """
+    rng = random.Random(3)
+    for _ in range(100):
+        count = rng.randint(2, 12)
+        blocks = [(2 * index, 2 * index + 2) for index in range(count)]
+        successors = [rng.sample(range(count), rng.randint(0, min(3, count))) for _ in range(count)]
+        monkeypatch.setattr(memory, "MAX_REACH_ENTRIES", 10**9)
+        oracle = Reachability(blocks, successors)
+        truth = {(s, t): oracle.reaches(s, t) for s in range(2 * count) for t in range(2 * count)}
+        monkeypatch.setattr(memory, "MAX_REACH_ENTRIES", rng.randint(0, 3 * count))
+        reach = Reachability(blocks, successors)
+        for (source, target), expected in truth.items():
+            exact = reach.exact
+            answer = reach.reaches(source, target)
+            if exact and reach.exact:
+                assert answer == expected, (blocks, successors, source, target)
+            else:
+                assert answer == (source != target)
+        assert reach.degraded == (not reach.exact)
+
+
+def test_block_reaches_after_the_budget(monkeypatch):
+    monkeypatch.setattr(memory, "MAX_REACH_ENTRIES", 0)
+    reach = Reachability([(0, 2), (2, 4)], [[1], []])
+    assert reach.exact
+    assert reach.block_reaches(1, 0)  # the search would exceed the budget: flow-insensitive answer
+    assert reach.degraded and not reach.exact and reach.block_reaches(0, 1)

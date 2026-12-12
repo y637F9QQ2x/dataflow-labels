@@ -47,7 +47,7 @@ def make_alert(name: str = "system", address: int = 0x401010, severity: str = "c
         ("a|b", "a\\|b"),
         ("`code`", "\\`code\\`"),
         ("*bold* _it_", "\\*bold\\* \\_it\\_"),
-        ("[link](http://x)", "\\[link\\](http://x)"),
+        ("[link](http://x)", "\\[link\\](http\\://x)"),
         ("{braces} (parens)", "{braces} (parens)"),
         ("<script>", "\\<script\\>"),
         ("# head", "# head"),
@@ -66,6 +66,21 @@ def test_escape_markdown_truncates():
     assert escape_markdown("x" * 300) == "x" * 197 + "..."
     assert escape_markdown("abcdef", limit=5) == "ab..."
     assert escape_markdown("abc", limit=3) == "abc"
+
+
+def test_escape_markdown_breaks_autolinks():
+    """Bare URLs, www. hosts and e-mail addresses in symbol names must not become clickable links."""
+    url = escape_markdown("https://evil.example/x")
+    assert re.search(r"(?<!\\)://", url) is None and url == "https\\://evil.example/x"
+    assert escape_markdown("www.a.b") == "www\\.a.b" and escape_markdown("WWW.A.B") == "WWW\\.A.B"
+    assert escape_markdown("a@b.c") == "a\\@b.c"
+    assert escape_markdown("std::string") == "std\\:\\:string"
+    assert escape_markdown("www\\.x") == "www\\\\.x"  # an escaped backslash stays escaped
+    for hostile in ("ftp://h/p", "mailto:x@y.z", "xmpp:a@b.c", "see www.example.com/a"):
+        escaped = escape_markdown(hostile)
+        assert re.search(r"(?<!\\)[:@]", escaped) is None and re.search(r"(?i)www\.", escaped) is None, escaped
+    line_separators = "a" + chr(0x2028) + "b" + chr(0x2029) + "c"
+    assert escape_markdown(line_separators) == "a b c"
 
 
 # ------------------------------------------------------------------ Markdown
@@ -262,6 +277,23 @@ def test_json_limits(monkeypatch):
         reporter.alert_to_dict("alert")  # type: ignore[arg-type]
     with pytest.raises(ParseError):
         from_json(None)
+
+
+def test_to_json_accepts_only_what_from_json_reads():
+    for binary in ({"name": "a\nb"}, {"path": "x" * 4097}, {"sha256": "\x7f"}):
+        with pytest.raises(ModelError):
+            to_json([make_alert()], binary=binary)
+    for rules in ("x" * 4097, "a\x00b"):
+        with pytest.raises(ModelError):
+            to_json([make_alert()], rules=rules)
+    rng = random.Random(3)
+    for _ in range(200):
+        binary = {key: "".join(rng.choice("ab/\\. é") for _ in range(rng.randrange(0, 20))) for key in rng.sample(["name", "path", "sha256"], rng.randint(0, 3))}
+        rules = rng.choice([None, "", "built-in rules", "x" * 4096])
+        text = to_json([make_alert()], binary=binary, rules=rules)
+        assert from_json(text) == [make_alert()]
+        document = json.loads(text)
+        assert document.get("binary", {}) == binary and document.get("rules") == rules
 
 
 def test_label_helpers():

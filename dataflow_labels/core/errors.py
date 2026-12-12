@@ -8,7 +8,7 @@ Malformed input never surfaces as ``IndexError``, ``KeyError``, ``TypeError``,
 
 from __future__ import annotations
 
-__all__ = ["DataflowError", "ModelError", "ParseError"]
+__all__ = ["DataflowError", "ModelError", "NewerFormatError", "ParseError"]
 
 
 class DataflowError(ValueError):
@@ -30,3 +30,11 @@ class ParseError(DataflowError):
         self.message = str(message)
         self.path = str(path)
         super().__init__(f"{self.path}: {self.message}" if self.path else self.message)
+
+
+class NewerFormatError(ParseError):
+    """A stored document was written by a newer version of Dataflow Labels (a format version this one does not know).
+
+    It is well-formed as far as this version can tell, so callers keep it
+    instead of treating it as corrupt.
+    """

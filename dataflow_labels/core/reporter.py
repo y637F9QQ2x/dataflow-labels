@@ -84,22 +84,29 @@ MAX_ALERTS_BYTES = 64 << 20
 MAX_LABELS_PER_ALERT = 256
 LINK_PREFIX = "binaryninja://?expr="
 MAX_ORIGINS_SHOWN = 3
+MAX_CONTEXT_TEXT = 4096
+"""Longest ``binary`` field and ``rules`` text of an alerts document."""
 
-_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff  ]")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\u2028\u2029]")
 # Escaped text never starts a line (line breaks become spaces), so ``#``, ``-``,
 # ``+`` and digits cannot open headings or lists and are left alone; with ``[``
-# and ``]`` escaped, parentheses and braces cannot form links either.
-_MARKDOWN_SPECIAL = re.compile(r"([\\`*_\[\]<>!|~^$])")
+# and ``]`` escaped, parentheses and braces cannot form links either.  ``:``
+# and ``@`` are escaped too (an escaped ASCII punctuation character is literal
+# text), which breaks the triggers of URL and e-mail autolinks
+# (``https://...``, ``user@host``), and so is the dot after ``www``.
+_MARKDOWN_SPECIAL = re.compile(r"([\\`*_\[\]<>!|~^$:@])")
+_WWW = re.compile(r"(?i)(www)\\?\.")
 
 
 def escape_markdown(text: Any, *, limit: int = 200) -> str:
-    """``text`` as inert Markdown: control characters removed, markup escaped, length capped."""
+    """``text`` as inert Markdown: control characters removed, markup and autolink triggers escaped, length capped."""
     value = str(text)
     if len(value) > limit:
         value = value[: max(limit - 3, 0)] + "..."
     value = _CONTROL.sub(" ", value)
     value = value.replace("&", "&amp;")
-    return _MARKDOWN_SPECIAL.sub(r"\\\1", value)
+    value = _MARKDOWN_SPECIAL.sub(r"\\\1", value)
+    return _WWW.sub(r"\1\\.", value)
 
 
 def _address(value: int, links: bool) -> str:
@@ -316,7 +323,8 @@ def _context(binary: Mapping[str, Any] | None) -> dict[str, Any]:
     for key, value in (binary or {}).items():
         if key not in ("name", "sha256", "path") or not isinstance(value, str):
             raise ModelError("binary context takes text 'name', 'path' and 'sha256' fields")
-        result[key] = value
+        # The limits from_json applies, so every document to_json writes can be read back.
+        result[key] = check_text(value, f"binary {key}", max_length=MAX_CONTEXT_TEXT, allow_empty=True)
     return result
 
 
@@ -369,7 +377,7 @@ def to_json(
     if context:
         document["binary"] = context
     if rules is not None:
-        document["rules"] = str(rules)
+        document["rules"] = check_text(str(rules), "rules", max_length=MAX_CONTEXT_TEXT, allow_empty=True)
     recorded = _settings(settings)
     if recorded:
         document["settings"] = recorded
@@ -394,9 +402,9 @@ def from_json(data: Any) -> list[SinkAlert]:
     if "binary" in obj:
         binary = expect_object(obj["binary"], "$.binary", optional=("name", "path", "sha256"))
         for key, value in binary.items():
-            expect_str(value, child("$.binary", key), max_length=4096, allow_empty=True)
+            expect_str(value, child("$.binary", key), max_length=MAX_CONTEXT_TEXT, allow_empty=True)
     if "rules" in obj:
-        expect_str(obj["rules"], "$.rules", max_length=4096, allow_empty=True)
+        expect_str(obj["rules"], "$.rules", max_length=MAX_CONTEXT_TEXT, allow_empty=True)
     if "settings" in obj:
         settings = obj["settings"]
         if not isinstance(settings, dict):

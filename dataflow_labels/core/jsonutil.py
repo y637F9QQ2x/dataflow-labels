@@ -44,11 +44,13 @@ _OTHER_BOMS = (
     (b"\xff\xfe", "UTF-16"),
     (b"\xfe\xff", "UTF-16"),
 )
-# Linear-time scrubbing used by the nesting check: first every two-character
-# escape, then every (now escape-free) string literal.
-_ESCAPE = re.compile(r"\\.", re.DOTALL)
-_STRING = re.compile(r'"[^"]*"')
-_BRACKET = re.compile(r"[\[\]{}]")
+# The nesting check scans the text in windows of this many characters, so no
+# single regex call holds the GIL over a whole large document.  Every token it
+# looks for is one character long (the character after a backslash is skipped
+# through the scan state), so the windows need no overlap.
+_DEPTH_WINDOW = 1 << 20
+_OUTSIDE = re.compile(r'["\[\]{}]')
+_INSIDE = re.compile(r'["\\]')
 _ADDRESS = re.compile(r"0[xX][0-9a-fA-F]{1,16}")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff]")
 _CONTROL_MULTILINE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff]")
@@ -91,18 +93,47 @@ def decode_text(data: Any, *, max_bytes: int, what: str = "document") -> str:
             raise ParseError(f"{what} is not valid UTF-8", f"@{start + exc.start}") from None
     else:
         raise ParseError(f"{what} must be text or bytes, not {type(data).__name__}")
-    if text.startswith("﻿"):
+    if text.startswith("\ufeff"):
         text = text[1:]
     return text
 
 
 def _check_depth(text: str, max_depth: int, what: str) -> None:
-    if text.count("[") + text.count("{") <= max_depth:
+    """Reject ``text`` when its brackets (outside string literals) nest deeper than ``max_depth``.
+
+    A state machine over one-character tokens: outside a string it looks for
+    quotes and brackets, inside one for the closing quote and backslashes (the
+    escaped character is skipped).  Every regex search covers at most
+    :data:`_DEPTH_WINDOW` characters.
+    """
+    size = len(text)
+    window = _DEPTH_WINDOW
+    opening = 0
+    for start in range(0, size, window):
+        opening += text.count("[", start, start + window) + text.count("{", start, start + window)
+        if opening > max_depth:
+            break
+    else:
         return
-    scrubbed = _STRING.sub("", _ESCAPE.sub("", text))
+    position = 0
     depth = 0
-    for match in _BRACKET.finditer(scrubbed):
-        if match.group() in "[{":
+    in_string = False
+    while position < size:
+        end = min(size, position + window)
+        match = (_INSIDE if in_string else _OUTSIDE).search(text, position, end)
+        if match is None:
+            position = end
+            continue
+        token = match.group()
+        position = match.end()
+        if in_string:
+            if token == "\\":
+                position += 1  # the escaped character, whatever it is
+            else:
+                in_string = False
+        elif token == '"':
+            in_string = True
+        elif token in "[{":
             depth += 1
             if depth > max_depth:
                 raise ParseError(f"{what} is nested deeper than {max_depth} levels")

@@ -9,6 +9,7 @@ from dataflow_labels.core.analysis import (
     MAX_ALERT_COMMENT,
     analyze,
     build_snapshot,
+    cap_alerts,
     comment_for_alerts,
     label_highlight,
     labeled_variables,
@@ -48,6 +49,22 @@ def sample_program() -> Program:
         CallSite(MAIN, 0x401010, 0x9010, "printf", [[r]]),
     ]
     return Program(defs, [FunctionInfo(MAIN, "main"), FunctionInfo(HELPER, "helper", [y])], sites)
+
+
+def test_cap_alerts_keeps_the_most_severe_in_order():
+    def alert(address: int, severity: str) -> SinkAlert:
+        return SinkAlert(CallSite(MAIN, address, 0x9000, "system", [[v("a")]]), SinkRule("system", [0], severity), LabelSet([NET]))
+
+    alerts = [alert(0x10, "low"), alert(0x20, "critical"), alert(0x30, "info"), alert(0x40, "critical"), alert(0x50, "high")]
+    kept, dropped = cap_alerts(alerts, 3)
+    assert [item.site.address for item in kept] == [0x20, 0x40, 0x50] and dropped == 2
+    kept, dropped = cap_alerts(alerts, 1)
+    assert [item.site.address for item in kept] == [0x20] and dropped == 4
+    assert cap_alerts(alerts) == (tuple(alerts), 0) and cap_alerts([], 0) == ((), 0)
+    with pytest.raises(ModelError):
+        cap_alerts(["alert"], 3)
+    with pytest.raises(ModelError):
+        cap_alerts(alerts, -1)
 
 
 def test_analyze_with_default_rules():

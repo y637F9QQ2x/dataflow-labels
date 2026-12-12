@@ -8,17 +8,22 @@ import random
 import pytest
 
 from dataflow_labels.core import snapshot as snapshot_module
-from dataflow_labels.core.errors import ModelError, ParseError
+from dataflow_labels.core.errors import ModelError, NewerFormatError, ParseError
+from dataflow_labels.core.jsonutil import format_address
 from dataflow_labels.core.models import CallSite, Label, LabelSet, SSAVar, memory_var
-from dataflow_labels.core.sinks import SinkAlert, SinkRule
+from dataflow_labels.core.reporter import alert_to_dict, label_to_dict
+from dataflow_labels.core.sinks import SinkAlert, SinkRule, Trace, TraceStep, severity_rank
 from dataflow_labels.core.snapshot import (
+    MAX_ANNOTATION_BYTES,
     MAX_COMMENT_LENGTH,
     Annotation,
     HighlightSpec,
     LabeledVar,
     Snapshot,
+    annotation_size,
     decode_snapshot,
     encode_snapshot,
+    fit_snapshot,
 )
 
 F = 0x401000
@@ -307,3 +312,189 @@ def test_snapshot_limits_and_defensive_paths(monkeypatch):
     with pytest.raises(ParseError) as info:
         decode_snapshot(text)
     assert info.value.path == "$.variables[0]"
+
+
+# ------------------------------------------------------- fitting and encoding
+
+
+def _old_encode(snap: Snapshot) -> str:
+    """The encoder of 1.0.0 (one json.dumps of the whole document): the oracle for the fragment encoding."""
+    position = {label: index for index, label in enumerate(snap.labels)}
+    document = {
+        "format": snapshot_module.SNAPSHOT_FORMAT,
+        "version": snapshot_module.FORMAT_VERSION,
+        "labels": [label_to_dict(label) for label in snap.labels],
+        "variables": [
+            [
+                format_address(item.var.func),
+                item.var.name,
+                item.var.version,
+                None if item.address is None else format_address(item.address),
+                sorted(position[label] for label in item.labels),
+            ]
+            for item in snap.variables
+        ],
+        "variables_truncated": snap.variables_truncated,
+        "alerts": [alert_to_dict(alert) for alert in snap.alerts],
+        "annotations": [snapshot_module._annotation_to_dict(item) for item in snap.annotations],
+        "stats": dict(snap.stats),
+    }
+    return json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
+def _old_replace(snap: Snapshot, alerts, variables, truncated, reduced) -> Snapshot:
+    stats = dict(snap.stats)
+    if reduced:
+        stats["snapshot_reduced"] = ", ".join(reduced)
+    return Snapshot(snap.labels, tuple(variables), tuple(alerts), snap.annotations, tuple(stats.items()), truncated)
+
+
+def _old_fit(snap: Snapshot, max_bytes: int) -> tuple[Snapshot, str]:
+    """fit_snapshot of 1.0.0 (re-encoding the whole document per step): the oracle for its decisions."""
+    text = _old_encode(snap)
+    if len(text) <= max_bytes:
+        return snap, text
+    alerts = list(snap.alerts)
+    variables = list(snap.variables)
+    reduced: list[str] = []
+    keep = len(alerts)
+    while len(text) > max_bytes and any(alert.traces for alert in alerts):
+        keep //= 2
+        alerts = [
+            alert if index < keep else SinkAlert(alert.site, alert.rule, alert.labels_at_site, alert.param_labels)
+            for index, alert in enumerate(snap.alerts)
+        ]
+        if "traces" not in reduced:
+            reduced.append("traces")
+        text = _old_encode(_old_replace(snap, alerts, variables, snap.variables_truncated, reduced))
+    truncated = snap.variables_truncated
+    while len(text) > max_bytes and variables:
+        variables = variables[: len(variables) // 2]
+        truncated = True
+        if "variables" not in reduced:
+            reduced.append("variables")
+        text = _old_encode(_old_replace(snap, alerts, variables, truncated, reduced))
+    if len(text) > max_bytes:
+        ranked = sorted(range(len(alerts)), key=lambda index: (-severity_rank(alerts[index].rule.severity), index))
+        keep = len(ranked)
+        while len(text) > max_bytes and keep:
+            keep //= 2
+            chosen = sorted(ranked[:keep])
+            if "alerts" not in reduced:
+                reduced.append("alerts")
+            text = _old_encode(_old_replace(snap, [alerts[index] for index in chosen], variables, truncated, reduced))
+        alerts = [alerts[index] for index in sorted(ranked[:keep])]
+    result = _old_replace(snap, alerts, variables, truncated, reduced)
+    return result, _old_encode(result)
+
+
+def _traced_alert(rng: random.Random, address: int) -> SinkAlert:
+    steps = tuple(TraceStep(F, rng.choice([None, address]), "step " * rng.randint(1, 4)) for _ in range(rng.randint(1, 3)))
+    site = CallSite(F, address, 0x9000, "system", [[v("a")]])
+    rule = SinkRule("system", [0], rng.choice(["info", "low", "medium", "high", "critical"]))
+    traces = (Trace("network", steps),) if rng.random() < 0.6 else ()
+    return SinkAlert(site, rule, LabelSet([NET]), ((0, LabelSet([NET])),), traces)
+
+
+def test_the_fragment_encoding_is_byte_identical_to_one_document_dump():
+    rng = random.Random(7)
+    assert encode_snapshot(sample_snapshot()) == _old_encode(sample_snapshot())
+    for _ in range(300):
+        snap = _random_snapshot(rng)
+        assert encode_snapshot(snap) == _old_encode(snap)
+
+
+def test_fit_snapshot_makes_the_same_reductions_as_before():
+    """Sizes come from fragment lengths, but every decision and every byte match re-encoding at each step."""
+    rng = random.Random(11)
+    checked = 0
+    for _ in range(200):
+        base = _random_snapshot(rng)
+        labels = base.labels if NET in base.labels else base.labels + (NET,)
+        alerts = tuple(_traced_alert(rng, 0x1000 + i) for i in range(rng.randint(0, 10)))
+        snap = Snapshot(labels, base.variables, alerts, base.annotations, base.stats, base.variables_truncated)
+        full = len(_old_encode(snap))
+        for max_bytes in sorted({full, full - 1, full // 2, full // 3, full // 5, 400}):
+            expected = _old_fit(snap, max_bytes)
+            if len(expected[1]) > max_bytes:
+                # 1.0.0 returned text that could not be read back; that is an error now.
+                with pytest.raises(ModelError):
+                    fit_snapshot(snap, max_bytes)
+                continue
+            assert fit_snapshot(snap, max_bytes) == expected
+            checked += 1
+    assert checked > 500
+
+
+def test_annotation_size_is_what_an_annotation_adds_to_the_encoding():
+    snap = sample_snapshot()
+    without = Snapshot(snap.labels, snap.variables, snap.alerts, (), snap.stats, snap.variables_truncated)
+    total = sum(annotation_size(item) for item in snap.annotations)
+    assert len(encode_snapshot(snap)) - len(encode_snapshot(without)) == total - 1  # n items, n - 1 commas
+    with pytest.raises(ModelError):
+        annotation_size("annotation")  # type: ignore[arg-type]
+    assert MAX_ANNOTATION_BYTES == snapshot_module.MAX_SNAPSHOT_BYTES // 2
+    with pytest.raises(ModelError):
+        fit_snapshot("snapshot")  # type: ignore[arg-type]
+
+
+def _annotated(count: int, comment: str = "Dataflow Labels: x") -> Snapshot:
+    annotations = tuple(
+        Annotation(0x401000 + i, F, comment, "", HighlightSpec("standard", "red"), HighlightSpec()) for i in range(count)
+    )
+    variables = tuple(LabeledVar(v(f"x{i}"), None, LabelSet([NET])) for i in range(50))
+    alert = SinkAlert(CallSite(F, 0x10, 0x9000, "system", [[v("a")]]), SinkRule("system"), LabelSet([NET]))
+    return Snapshot(labels=(NET,), variables=variables, alerts=(alert,) * 3, annotations=annotations)
+
+
+def test_fit_snapshot_never_returns_text_that_cannot_be_read_back():
+    snap = _annotated(200)
+    annotations = sum(annotation_size(item) for item in snap.annotations)
+    with pytest.raises(ModelError, match="annotations alone"):
+        fit_snapshot(snap, max_bytes=annotations // 2)
+    # Variables (and if need be alerts) are dropped to make room; the annotations are always kept.
+    bare = Snapshot(labels=snap.labels, alerts=snap.alerts, annotations=snap.annotations, variables_truncated=True)
+    limit = len(encode_snapshot(bare)) + 200
+    reduced, text = fit_snapshot(snap, max_bytes=limit)
+    assert len(text) <= limit and reduced.annotations == snap.annotations
+    assert reduced.stat("snapshot_reduced") == "variables" and 0 < len(reduced.variables) < 50
+    assert decode_snapshot(text) == reduced
+    tight = len(encode_snapshot(Snapshot(labels=snap.labels, annotations=snap.annotations, variables_truncated=True))) + 60
+    reduced, text = fit_snapshot(snap, max_bytes=tight)
+    assert len(text) <= tight and reduced.annotations == snap.annotations and reduced.alerts == ()
+    assert reduced.stat("snapshot_reduced") == "variables, alerts" and decode_snapshot(text) == reduced
+
+
+def test_fit_snapshot_postcondition_on_random_sizes():
+    rng = random.Random(5)
+    for _ in range(150):
+        snap = _annotated(rng.randint(0, 40), "c" * rng.randint(1, 300))
+        annotations = sum(annotation_size(item) for item in snap.annotations)
+        max_bytes = rng.randint(2_000, 30_000)  # far above the labels, statistics and framing (about 300 bytes)
+        try:
+            reduced, text = fit_snapshot(snap, max_bytes)
+        except ModelError:
+            assert annotations > max_bytes // 2  # only when the annotations take more than their share
+            continue
+        assert len(text) <= max_bytes and decode_snapshot(text) == reduced
+        assert reduced.annotations == snap.annotations
+
+
+def test_results_of_a_newer_format_are_recognized():
+    document = _document()
+    document["version"] = 2
+    document["added_in_version_2"] = []
+    with pytest.raises(NewerFormatError) as info:
+        decode_snapshot(json.dumps(document))
+    assert info.value.path == "$.version" and isinstance(info.value, ParseError)
+    for version in (0, True, "2"):
+        document = _document()
+        document["version"] = version
+        with pytest.raises(ParseError) as info:
+            decode_snapshot(json.dumps(document))
+        assert not isinstance(info.value, NewerFormatError)
+    other = _document()
+    other.update(format="something else", version=2)
+    with pytest.raises(ParseError) as info:
+        decode_snapshot(json.dumps(other))
+    assert not isinstance(info.value, NewerFormatError)

@@ -240,6 +240,15 @@ def test_mark_and_remove_sinks(plugin, sample_view):
     assert adapter.load_manual_sinks(sample_view) == () and "Removed 2 manual sinks" in last_message()
 
 
+def test_a_call_without_arguments_cannot_be_a_sink(plugin, sample_view):
+    sample_view.add_function(0x401300, "caller", instructions=[il.call([], il.const_ptr(HELPER), [], address=0x401304)])
+    run("Mark Sink Here...", sample_view, 0x401304)
+    assert last_message() == (
+        "The call at 0x401304 has no arguments, so no labeled data can reach it; a manual sink needs an argument."
+    )
+    assert adapter.load_manual_sinks(sample_view) == () and not bn.interaction_calls
+
+
 def test_clear_manual_sinks(plugin, sample_view):
     run("Clear Manual Sinks...", sample_view)
     assert last_message() == "This view has no manual sinks."
@@ -346,11 +355,11 @@ def test_summary_texts(plugin, sample_view):
         "Propagation:** cancelled",
         "(2 thunks resolved to their targets)",
         "3 indirect calls resolved, 1 unresolved; 1 system call named",
-        "2 functions that call sources or sinks were left out by the function limit: reader, parse",
+        "2 functions that call sources or sinks were left out by the function limit\\: reader, parse",
         "(Maximum Functions, dataflow\\_labels.maxFunctions)",
         "- **Manual:** 1 source, 2 sinks",
-        "labels the active rules do not define: ghost",
-        "labeled nothing (there is no SSA definition, call argument or parameter for them): 0x10 (network, defs)",
+        "labels the active rules do not define\\: ghost",
+        "labeled nothing (there is no SSA definition, call argument or parameter for them)\\: 0x10 (network, defs)",
     ):
         assert text in report, text
     other = plugin.render_report(sample_view, Snapshot(stats=(("complete", False), ("reason", "weird"))))
@@ -502,7 +511,7 @@ def test_counts_in_the_report_are_pluralized(plugin, sample_view):
     for text in (
         "complete; 1 iteration, 1 context",
         "1 function beyond the function limit was not analyzed",
-        "1 function that calls sources or sinks was left out by the function limit: handler",
+        "1 function that calls sources or sinks was left out by the function limit\\: handler",
         "1 function had no MLIL SSA and was not analyzed",
         "1 function could not be read and was not analyzed",
         "1 function did not fit the variable budget; calls to it were treated as calls to unanalyzed code",

@@ -69,14 +69,24 @@ def test_missing_binaryninja_is_tolerated(package_name, monkeypatch, capsys):
     assert capsys.readouterr().err == ""
 
 
-def test_a_broken_installation_says_why_in_the_log(package_name, monkeypatch, capsys):
-    """Any other import failure goes to standard error, which Binary Ninja shows in its log."""
+def test_a_broken_installation_fails_the_load(package_name, monkeypatch):
+    """Any other import failure is raised, so Binary Ninja reports the plugin as failed instead of loading nothing."""
     monkeypatch.setitem(sys.modules, f"{package_name}.dataflow_labels.core.engine", None)
-    _load_root(package_name)
-    error = capsys.readouterr().err
-    assert error.startswith("[Dataflow Labels] the plugin could not be loaded: ")
-    assert f"{package_name}.dataflow_labels.core.engine" in error and "Traceback (most recent call last)" in error
+    with pytest.raises(ImportError, match="core.engine"):
+        _load_root(package_name)
     assert bn.PluginCommand.registered == []
+
+
+def test_importing_the_entry_point_on_its_own_does_nothing(capsys):
+    """Outside a package (no __package__) the relative import cannot work: skipped silently, nothing raised."""
+    spec = importlib.util.spec_from_file_location(
+        "standalone_" + uuid.uuid4().hex[:12], os.path.join(ROOT, "__init__.py"), submodule_search_locations=None
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert not module.__package__
+    assert bn.PluginCommand.registered == [] and capsys.readouterr() == ("", "")
 
 
 def test_registered_commands_work_under_the_random_name(package_name, sample_view):

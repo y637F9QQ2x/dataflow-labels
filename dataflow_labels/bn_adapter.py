@@ -3,8 +3,10 @@
 * :func:`extract_program` walks the MLIL SSA form of every function and builds
   a core :class:`~.core.models.Program` (definitions, call sites, returns and
   the memory model described below).
-* :func:`apply_annotations` / :func:`clear_annotations` carry out a plan of
-  comments, highlights and tags, remembering what was there before.
+* :func:`replace_annotations` removes the previous run's comments, highlights
+  and tags and carries out a new plan in one undo step, remembering what was
+  there before (:func:`apply_annotations` / :func:`clear_annotations` do one
+  half each).
 * The ``load_*``/``store_*`` helpers keep results, per-view rules and manual
   sources and sinks in the view's metadata.
 
@@ -43,7 +45,6 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import itertools
-import os
 import re
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Iterator
@@ -51,7 +52,7 @@ from typing import Any, Callable, Iterable, Iterator
 import binaryninja as bn
 
 from .core.analysis import PlannedAnnotation
-from .core.errors import ParseError
+from .core.errors import DataflowError, ParseError
 from .core.memory import (
     MAX_BASES,
     MAX_DEREF_DEPTH,
@@ -85,6 +86,7 @@ from .core.models import (
 )
 from .core.patterns import consumes_va_list
 from .core.rules import (
+    MAX_MANUAL_BYTES,
     ManualSink,
     ManualSource,
     dump_manual_sinks,
@@ -93,12 +95,14 @@ from .core.rules import (
     parse_manual_sources,
 )
 from .core.snapshot import (
+    MAX_ANNOTATION_BYTES,
     MAX_COMMENT_LENGTH,
     MAX_TAG_LENGTH,
     STANDARD_COLORS,
     Annotation,
     HighlightSpec,
     Snapshot,
+    annotation_size,
     decode_snapshot,
     fit_snapshot,
 )
@@ -132,6 +136,7 @@ __all__ = [
     "log_info",
     "log_warn",
     "remove_metadata",
+    "replace_annotations",
     "spec_to_highlight",
     "store_manual_sinks",
     "store_manual_sources",
@@ -432,6 +437,7 @@ class ExtractStats:
     named_syscalls: int = 0
     renamed_variables: int = 0
     out_of_scope: int = 0
+    reach_degraded: int = 0
     cancelled: bool = False
     priority: tuple[int, ...] = ()
     relevant_skipped: tuple[str, ...] = ()
@@ -453,6 +459,7 @@ class ExtractStats:
             "extract_unresolved_indirect": self.unresolved_indirect,
             "extract_named_syscalls": self.named_syscalls,
             "extract_out_of_scope": self.out_of_scope,
+            "extract_reach_degraded": self.reach_degraded,
             "extract_relevant_skipped": len(self.relevant_skipped),
         }
         if self.relevant_skipped:
@@ -746,10 +753,35 @@ class _Context:
         self.cancelled = cancelled
         self.names: dict[int, str] = {}
         self.thunks: dict[int, tuple[int | None, str]] = {}
-        self.extracted: set[int] = set()
+        self.extracted: Any = set()
         self.globals: dict[int, int | None] = {}
         self.syscall_names: dict[int, str | None] = {}
         self.param_types: dict[int, list[Any] | None] = {}
+        self.lazy: dict[int, Any] | None = None
+        self.direct: dict[int, tuple[int | None, str] | None] = {}
+
+    def use_lazy_thunks(self, functions: dict[int, Any]) -> None:
+        """Find thunks on demand among ``functions`` (start -> function) instead of all up front.
+
+        Only the functions a call actually reaches are examined (what
+        :func:`_resolve_thunks` would record for them, chains included), and
+        ``extracted`` answers "a function of the view that is not a thunk".
+        """
+        self.lazy = functions
+        self.extracted = _LazyExtracted(self)
+
+    def direct_thunk(self, address: int) -> tuple[int | None, str] | None:
+        """Where the thunk at ``address`` leads directly (one hop); None when it is no thunk (lazy mode only)."""
+        if address in self.direct:
+            return self.direct[address]
+        func = self.lazy.get(address) if self.lazy is not None else None
+        result = None
+        if func is not None:
+            target = _thunk_target(self, func)
+            if target is not None:
+                result = (target[0], target[1] or function_name(func))
+        self.direct[address] = result
+        return result
 
     def writable_argument(self, address: int, position: int) -> bool:
         """A call to unanalysed code at ``address`` may write through argument ``position`` (not a pointer to const)."""
@@ -774,6 +806,20 @@ class _Context:
         thunk = self.thunks.get(address)
         if thunk is not None:
             return thunk
+        if self.lazy is not None:
+            direct = self.direct_thunk(address)
+            if direct is not None:
+                # Follow the chain exactly as _resolve_thunks does.
+                target, name = direct
+                hops = 0
+                while target is not None and hops < _MAX_THUNK_HOPS and target != address:
+                    following = self.direct_thunk(target)
+                    if following is None:
+                        break
+                    target, name = following[0], following[1] or name
+                    hops += 1
+                thunk = self.thunks[address] = (target, name or function_name(self.lazy.get(address)))
+                return thunk
         return address, self.name_at(address)
 
     def global_key(self, address: int) -> int | None:
@@ -824,6 +870,17 @@ def _flag(segment: Any, name: str) -> bool:
         return False
 
 
+class _LazyExtracted:
+    """``address in ctx.extracted`` for lazy thunk resolution: a function of the view that is not a thunk."""
+
+    def __init__(self, ctx: _Context) -> None:
+        self.ctx = ctx
+
+    def __contains__(self, address: object) -> bool:
+        lazy = self.ctx.lazy
+        return lazy is not None and address in lazy and self.ctx.direct_thunk(address) is None  # type: ignore[arg-type]
+
+
 class _FunctionExtractor:
     def __init__(self, ctx: _Context, func: Any, start: int) -> None:
         self.ctx = ctx
@@ -871,6 +928,15 @@ class _FunctionExtractor:
 
     # -- driver ----------------------------------------------------------------------
 
+    def _poll(self, count: int) -> None:
+        """Every 4096 steps of a loop, stop when the run was cancelled.
+
+        Called at the top of a loop iteration, outside its ``try`` block:
+        :class:`_Cancelled` is an ``Exception`` and must not be swallowed.
+        """
+        if count % 4096 == 0 and self.ctx.cancelled is not None and self.ctx.cancelled():
+            raise _Cancelled()
+
     def run(self) -> tuple[list[SSADef], list[CallSite], FunctionInfo, set[SSAVar]] | None:
         ssa = _ssa_function(self.func)
         if ssa is None:
@@ -883,28 +949,32 @@ class _FunctionExtractor:
                 self.stats.truncated_functions += 1
                 break
             count += 1
-            if count % 4096 == 0 and self.ctx.cancelled is not None and self.ctx.cancelled():
-                raise _Cancelled()
+            self._poll(count)
             index = _int_attr(instr, "instr_index", MAX_ADDRESS)
             instructions.append((count - 1 if index is None else index, instr))
         self.stats.instructions += count
         self.reach = _reachability(ssa)
         self._parameters()
-        for index, instr in instructions:
+        for step, (index, instr) in enumerate(instructions, 1):
+            self._poll(step)
             self.index = index
             try:
                 self._scan(instr)
             except Exception:
                 pass  # the second pass reports the instruction
         self.bases = resolve_bases(self.atoms)
-        for index, instr in instructions:
+        for step, (index, instr) in enumerate(instructions, 1):
+            self._poll(step)
             self.index = index
             try:
                 self._instruction(instr)
             except Exception as exc:  # one odd instruction must not end the run
                 self.stats.skipped_instructions += 1
                 log_debug(f"skipped an instruction in {self.address:#x}: {type(exc).__name__}: {exc}")
-        return self._finish()
+        result = self._finish()
+        if self.reach.degraded:
+            self.stats.reach_degraded += 1
+        return result
 
     # -- variables -----------------------------------------------------------------
 
@@ -1652,8 +1722,18 @@ class _FunctionExtractor:
         except Exception:
             name = None
         if isinstance(name, str) and name and address is not None:
+            # An intrinsic writes no argument's memory through rules (a memory intrinsic's write is modelled above),
+            # so every position records an empty write list: rules never fall back to labeling the pointers themselves.
             self.sites.append(
-                {"address": address, "callee": None, "name": _clean(name, limit=MAX_NAME_LENGTH), "args": args, "outputs": list(outputs), "memory_out": None, "writes": None}
+                {
+                    "address": address,
+                    "callee": None,
+                    "name": _clean(name, limit=MAX_NAME_LENGTH),
+                    "args": args,
+                    "outputs": list(outputs),
+                    "memory_out": None,
+                    "writes": [[] for _ in args],
+                }
             )
 
     def _jump(self, instr: Any) -> None:
@@ -1738,7 +1818,8 @@ class _FunctionExtractor:
         self._index_stored()
         read_objects = {read.obj for read in self.reads} | {deep.obj for deep in self.deep_reads}
         children = self._children(set(self.writes) | read_objects | self.shared_used)
-        for request in self.deep_writes:
+        for step, request in enumerate(self.deep_writes, 1):
+            self._poll(step)
             for obj in self._reachable(request.obj, request.index, children):
                 if obj not in read_objects and not is_shared(obj) and self._param_anchor(obj) is None:
                     continue  # nothing here would see it
@@ -1747,7 +1828,8 @@ class _FunctionExtractor:
                 if not any(item is write for item in request.group):
                     request.group.append(write)
         children = self._children(set(self.writes) | self.shared_used)
-        for deep in self.deep_reads:
+        for step, deep in enumerate(self.deep_reads, 1):
+            self._poll(step)
             for obj in self._reachable(deep.obj, deep.index, children):
                 if is_shared(obj):
                     deep.parts.append(self._shared_var(obj))
@@ -1763,7 +1845,8 @@ class _FunctionExtractor:
         for read in self.reads:
             read_counts[read.obj] = read_counts.get(read.obj, 0) + 1
         merged: dict[tuple[str, Any], SSAVar | None] = {}
-        for read in self.reads:
+        for step, read in enumerate(self.reads, 1):
+            self._poll(step)
             writes = self.writes.get(read.obj, ())
             if writes and read_counts[read.obj] * len(writes) > _MAX_PAIRS_PER_OBJECT:
                 # Too many writes and reads of one object to match pairwise: every read sees every write.
@@ -1971,10 +2054,36 @@ def _passes_parameters_through(func: Any, instr: Any) -> bool:
     return True
 
 
-def _resolve_thunks(ctx: _Context, functions: list[tuple[int, Any]]) -> list[tuple[int, Any]]:
-    """Record every thunk in ``ctx.thunks`` (following chains) and return the other functions."""
+_POLL_FUNCTIONS = 256
+"""The whole-program passes of :func:`extract_program` check for cancellation every this many functions."""
+
+
+def _checkpoint(
+    position: int, total: int, what: str, cancelled: Callable[[], bool] | None, progress: Callable[[str], None] | None
+) -> None:
+    """Every :data:`_POLL_FUNCTIONS` functions of a pass: report progress and stop when the run was cancelled."""
+    if not position or position % _POLL_FUNCTIONS:
+        return
+    if cancelled is not None and cancelled():
+        raise _Cancelled()
+    if progress is not None:
+        progress(f"{what} {position}/{total}")
+
+
+def _resolve_thunks(
+    ctx: _Context,
+    functions: list[tuple[int, Any]],
+    cancelled: Callable[[], bool] | None = None,
+    progress: Callable[[str], None] | None = None,
+) -> list[tuple[int, Any]]:
+    """Record every thunk in ``ctx.thunks`` (following chains) and return the other functions.
+
+    With ``cancelled``, :class:`_Cancelled` is raised when it turns True (checked every
+    :data:`_POLL_FUNCTIONS` functions).
+    """
     direct: dict[int, tuple[int | None, str]] = {}
-    for start, func in functions:
+    for position, (start, func) in enumerate(functions):
+        _checkpoint(position, len(functions), "resolving thunks", cancelled, progress)
         target = _thunk_target(ctx, func)
         if target is not None:
             name = target[1] or function_name(func)
@@ -1987,6 +2096,66 @@ def _resolve_thunks(ctx: _Context, functions: list[tuple[int, Any]]) -> list[tup
         ctx.thunks[start] = (target, name or function_name(dict(functions).get(start)))
     ctx.stats.thunks = len(direct)
     return [(start, func) for start, func in functions if start not in direct]
+
+
+def _select_functions(
+    ctx: _Context, unique: dict[int, Any], functions: list[tuple[int, Any]], progress: Callable[[str], None] | None
+) -> list[tuple[int, Any]]:
+    """The functions a run extracts: thunks resolved, limited to ``options.roots`` and ranked under ``max_functions``.
+
+    Records the priority order and what was left out in ``ctx.stats``; raises
+    :class:`_Cancelled` when the run is cancelled.
+    """
+    options, stats, cancelled = ctx.options, ctx.stats, ctx.cancelled
+    functions = _resolve_thunks(ctx, functions, cancelled, progress)
+    callees: dict[int, list[int]] = {}
+
+    def edges() -> dict[int, list[int]]:
+        if not callees:
+            for position, (start, func) in enumerate(functions):
+                _checkpoint(position, len(functions), "reading the call graph", cancelled, progress)
+                resolved = []
+                for target in _callee_addresses(func):
+                    final = ctx.resolve(target)[0]
+                    resolved.append(final if final is not None else target)
+                callees[start] = resolved
+        return callees
+
+    if options.roots:
+        scope = set(reachable_functions(edges(), [root for root in options.roots if root in dict(functions)]))
+        inside = [(start, func) for start, func in functions if start in scope]
+        stats.out_of_scope = len(functions) - len(inside)
+        functions = inside
+    priority: list[int] = [start for start, _ in functions]
+    if len(functions) > options.max_functions:
+        if options.relevant is not None:
+            graph = edges()
+            relevance: dict[str, bool] = {}
+
+            def relevant(name: str) -> bool:
+                # The same import names recur in thousands of functions: match each name against the rules once.
+                hit = relevance.get(name)
+                if hit is None:
+                    hit = relevance[name] = bool(options.relevant(name))
+                return hit
+
+            interesting = set()
+            for position, (start, func) in enumerate(functions):
+                _checkpoint(position, len(functions), "ranking functions", cancelled, progress)
+                names = [function_name(func)] + [ctx.resolve(target)[1] for target in graph.get(start, ())]
+                if any(name and relevant(name) for name in names):
+                    interesting.add(start)
+            priority = rank_by_proximity([start for start, _ in functions], graph, interesting)
+            kept = set(priority[: options.max_functions])
+            stats.relevant_skipped = tuple(
+                function_name(unique[start]) or f"{start:#x}" for start in sorted(interesting - kept)
+            )
+        else:
+            kept = {start for start, _ in functions[: options.max_functions]}
+        stats.over_limit = len(functions) - options.max_functions
+        functions = [(start, func) for start, func in functions if start in kept]
+    stats.priority = tuple(priority)
+    return functions
 
 
 def extract_program(
@@ -2011,44 +2180,13 @@ def extract_program(
             stats.total_functions += 1
             unique.setdefault(start, func)
     functions = sorted(unique.items(), key=lambda item: item[0])
-    functions = _resolve_thunks(ctx, functions)
-    callees: dict[int, list[int]] = {}
-
-    def edges() -> dict[int, list[int]]:
-        if not callees:
-            for start, func in functions:
-                resolved = []
-                for target in _callee_addresses(func):
-                    final = ctx.resolve(target)[0]
-                    resolved.append(final if final is not None else target)
-                callees[start] = resolved
-        return callees
-
-    if options.roots:
-        scope = set(reachable_functions(edges(), [root for root in options.roots if root in dict(functions)]))
-        inside = [(start, func) for start, func in functions if start in scope]
-        stats.out_of_scope = len(functions) - len(inside)
-        functions = inside
-    priority: list[int] = [start for start, _ in functions]
-    if len(functions) > options.max_functions:
-        if options.relevant is not None:
-            graph = edges()
-            interesting = set()
-            for start, func in functions:
-                names = [function_name(func)] + [ctx.resolve(target)[1] for target in graph.get(start, ())]
-                if any(name and options.relevant(name) for name in names):
-                    interesting.add(start)
-            priority = rank_by_proximity([start for start, _ in functions], graph, interesting)
-            kept = set(priority[: options.max_functions])
-            stats.relevant_skipped = tuple(
-                function_name(unique[start]) or f"{start:#x}" for start in sorted(interesting - kept)
-            )
-        else:
-            kept = {start for start, _ in functions[: options.max_functions]}
-        stats.over_limit = len(functions) - options.max_functions
-        functions = [(start, func) for start, func in functions if start in kept]
+    try:
+        functions = _select_functions(ctx, unique, functions, progress)
+    except _Cancelled:
+        stats.cancelled = True
+        return Program((), (), (), frozenset()), stats
     ctx.extracted = {start for start, _ in functions}
-    stats.priority = tuple(start for start in priority if start in ctx.extracted)
+    stats.priority = tuple(start for start in stats.priority if start in ctx.extracted)
     defs: list[SSADef] = []
     sites: list[CallSite] = []
     infos: list[FunctionInfo] = []
@@ -2116,18 +2254,18 @@ def inspect_address(view: Any, address: int, options: ExtractOptions | None = No
     if not containing:
         return result
     ctx = _Context(view, options, ExtractStats(), None)
+    unique: dict[int, Any] = {}
     try:
-        unique: dict[int, Any] = {}
         for func in view.functions:
             start = _start(func)
             if start is not None:
                 unique.setdefault(start, func)
-        functions = sorted(unique.items(), key=lambda item: item[0])
     except Exception:
-        functions = []
+        unique = {}
     # Like a run: calls through thunks reach their targets, and calls to the other functions of the view
-    # may write through their arguments.
-    ctx.extracted = {start for start, _ in _resolve_thunks(ctx, functions)}
+    # may write through their arguments.  Only the functions a call here reaches are checked for being
+    # thunks (on demand), not every function of the view.
+    ctx.use_lazy_thunks(unique)
     for func in containing:
         start = _start(func)
         if start is None:
@@ -2203,7 +2341,8 @@ def binary_context(view: Any) -> dict[str, str]:
             break
     if path:
         result["path"] = _clean(path, limit=4096)
-        result["name"] = _clean(os.path.basename(path), limit=4096)
+        # The last segment on every OS: a database made on Windows keeps a backslash path on macOS and Linux.
+        result["name"] = _clean(path.replace("\\", "/").rsplit("/", 1)[-1], limit=4096)
     try:
         raw = getattr(file, "raw", None) or view
         start, length = int(raw.start), int(raw.length)
@@ -2350,107 +2489,173 @@ def _our_tags(func: Any, address: int, text: str) -> list[Any]:
     return [tag for tag in tags if getattr(getattr(tag, "type", None), "name", None) == TAG_TYPE_NAME and getattr(tag, "data", None) == text]
 
 
-def apply_annotations(view: Any, planned: Iterable[PlannedAnnotation]) -> tuple[Annotation, ...]:
+def _apply(view: Any, items: list[PlannedAnnotation], max_bytes: int) -> tuple[tuple[Annotation, ...], bool]:
+    """Carry out ``items`` (inside the caller's undo step); return what was done and whether the byte budget cut it.
+
+    Before a plan changes the view, the :class:`Annotation` it would record is
+    sized (:func:`~.core.snapshot.annotation_size`); when it does not fit in
+    what is left of ``max_bytes`` the plan and every later one are skipped.  A
+    change that fails only makes the recorded annotation smaller.
+    """
+    applied: list[Annotation] = []
+    spent = 0
+    truncated = False
+    tags_ready = any(plan.tag for plan in items) and _ensure_tag_type(view)
+    for plan in items:
+        func = _function_at(view, plan.function)
+        comment = None
+        previous_comment = ""
+        if plan.comment is not None:
+            previous_comment = _get_comment(view, func, plan.address)
+            combined = f"{previous_comment}\n{plan.comment}" if previous_comment else plan.comment
+            if len(combined) <= MAX_COMMENT_LENGTH and not _COMMENT_CONTROL.search(combined):
+                comment = combined
+            else:
+                previous_comment = ""
+        highlight = previous_highlight = None
+        if plan.highlight is not None and func is not None:
+            previous_highlight = _get_highlight(func, plan.address)
+            highlight = plan.highlight
+        tag = None
+        if plan.tag and tags_ready and func is not None:
+            text = plan.tag[:MAX_TAG_LENGTH]
+            if not _COMMENT_CONTROL.search(text) and not _our_tags(func, plan.address, text):
+                tag = text
+        if comment is None and highlight is None and tag is None:
+            continue
+        owner = plan.function if func is not None else None
+        size = annotation_size(Annotation(plan.address, owner, comment, previous_comment, highlight, previous_highlight, tag))
+        if spent + size > max_bytes:
+            truncated = True
+            break
+        spent += size
+        if comment is not None:
+            try:
+                _set_comment(view, func, plan.address, comment)
+            except Exception as exc:
+                log_debug(f"could not comment {plan.address:#x}: {exc}")
+                comment = None
+        if highlight is not None:
+            try:
+                func.set_user_instr_highlight(plan.address, spec_to_highlight(highlight))
+            except Exception as exc:
+                log_debug(f"could not highlight {plan.address:#x}: {exc}")
+                highlight = None
+        if tag is not None:
+            try:
+                func.add_tag(TAG_TYPE_NAME, tag, plan.address)
+            except Exception as exc:
+                log_debug(f"could not tag {plan.address:#x}: {exc}")
+                tag = None
+        if comment is None and highlight is None and tag is None:
+            continue
+        if highlight is None:
+            previous_highlight = None
+        applied.append(Annotation(plan.address, owner, comment, previous_comment, highlight, previous_highlight, tag))
+    return tuple(applied), truncated
+
+
+def _clear(view: Any, annotations: Iterable[Annotation]) -> int:
+    """Undo ``annotations`` (inside the caller's undo step); return how many were restored."""
+    restored = 0
+    for item in reversed(list(annotations)):
+        func = _function_at(view, item.function) if item.function is not None else None
+        if item.function is not None and func is None:
+            continue
+        touched = False
+        if item.comment is not None and _get_comment(view, func, item.address) == item.comment:
+            try:
+                _set_comment(view, func, item.address, item.previous_comment)
+                touched = True
+            except Exception as exc:
+                log_debug(f"could not restore the comment at {item.address:#x}: {exc}")
+        if item.highlight is not None and func is not None:
+            if _get_highlight(func, item.address) == item.highlight:
+                previous = item.previous_highlight or HighlightSpec()
+                try:
+                    func.set_user_instr_highlight(item.address, spec_to_highlight(previous))
+                    touched = True
+                except Exception as exc:
+                    log_debug(f"could not restore the highlight at {item.address:#x}: {exc}")
+        if item.tag is not None and func is not None:
+            for tag in _our_tags(func, item.address, item.tag)[:1]:
+                try:
+                    func.remove_user_address_tag(item.address, tag)
+                    touched = True
+                except Exception as exc:
+                    log_debug(f"could not remove the tag at {item.address:#x}: {exc}")
+        if touched:
+            restored += 1
+    return restored
+
+
+def apply_annotations(
+    view: Any, planned: Iterable[PlannedAnnotation], *, max_bytes: int = MAX_ANNOTATION_BYTES
+) -> tuple[Annotation, ...]:
     """Carry out ``planned`` in one undo step; return what was done (with the previous state).
 
     An existing comment is kept and the plugin's text is appended below it.
     An address whose existing comment cannot be stored safely (too long or
     with control characters) gets no comment.  Tags go into the
-    :data:`TAG_TYPE_NAME` tag type (created when needed).
+    :data:`TAG_TYPE_NAME` tag type (created when needed).  Plans stop where
+    the recorded annotations would exceed ``max_bytes`` of snapshot text.
     """
-    applied: list[Annotation] = []
     items = list(planned)
     with _transaction(view):
-        tags_ready = any(plan.tag for plan in items) and _ensure_tag_type(view)
-        for plan in items:
-            func = _function_at(view, plan.function)
-            comment = None
-            previous_comment = ""
-            if plan.comment is not None:
-                previous_comment = _get_comment(view, func, plan.address)
-                combined = f"{previous_comment}\n{plan.comment}" if previous_comment else plan.comment
-                if len(combined) <= MAX_COMMENT_LENGTH and not _COMMENT_CONTROL.search(combined):
-                    try:
-                        _set_comment(view, func, plan.address, combined)
-                        comment = combined
-                    except Exception as exc:
-                        log_debug(f"could not comment {plan.address:#x}: {exc}")
-                else:
-                    previous_comment = ""
-            highlight = previous_highlight = None
-            if plan.highlight is not None and func is not None:
-                previous_highlight = _get_highlight(func, plan.address)
-                try:
-                    func.set_user_instr_highlight(plan.address, spec_to_highlight(plan.highlight))
-                    highlight = plan.highlight
-                except Exception as exc:
-                    log_debug(f"could not highlight {plan.address:#x}: {exc}")
-                    previous_highlight = None
-            tag = None
-            if plan.tag and tags_ready and func is not None:
-                text = plan.tag[:MAX_TAG_LENGTH]
-                if not _COMMENT_CONTROL.search(text) and not _our_tags(func, plan.address, text):
-                    try:
-                        func.add_tag(TAG_TYPE_NAME, text, plan.address)
-                        tag = text
-                    except Exception as exc:
-                        log_debug(f"could not tag {plan.address:#x}: {exc}")
-            if comment is None and highlight is None and tag is None:
-                continue
-            owner = plan.function if func is not None else None
-            if highlight is None:
-                previous_highlight = None
-            applied.append(Annotation(plan.address, owner, comment, previous_comment, highlight, previous_highlight, tag))
-    return tuple(applied)
+        applied, _ = _apply(view, items, max_bytes)
+    return applied
 
 
 def clear_annotations(view: Any, annotations: Iterable[Annotation]) -> int:
-    """Undo ``annotations`` where they are still as the plugin left them; return how many were restored.
+    """Undo ``annotations`` where they are still as the plugin left them (one undo step); return how many were restored.
 
     A comment or highlight the user changed afterwards is left alone; a tag
     is removed while a tag of the plugin's type with the same text is there.
     """
-    restored = 0
     with _transaction(view):
-        for item in reversed(list(annotations)):
-            func = _function_at(view, item.function) if item.function is not None else None
-            if item.function is not None and func is None:
-                continue
-            touched = False
-            if item.comment is not None and _get_comment(view, func, item.address) == item.comment:
-                try:
-                    _set_comment(view, func, item.address, item.previous_comment)
-                    touched = True
-                except Exception as exc:
-                    log_debug(f"could not restore the comment at {item.address:#x}: {exc}")
-            if item.highlight is not None and func is not None:
-                if _get_highlight(func, item.address) == item.highlight:
-                    previous = item.previous_highlight or HighlightSpec()
-                    try:
-                        func.set_user_instr_highlight(item.address, spec_to_highlight(previous))
-                        touched = True
-                    except Exception as exc:
-                        log_debug(f"could not restore the highlight at {item.address:#x}: {exc}")
-            if item.tag is not None and func is not None:
-                for tag in _our_tags(func, item.address, item.tag)[:1]:
-                    try:
-                        func.remove_user_address_tag(item.address, tag)
-                        touched = True
-                    except Exception as exc:
-                        log_debug(f"could not remove the tag at {item.address:#x}: {exc}")
-            if touched:
-                restored += 1
-    return restored
+        return _clear(view, annotations)
+
+
+def replace_annotations(
+    view: Any,
+    previous: Iterable[Annotation],
+    planned: Iterable[PlannedAnnotation],
+    *,
+    max_bytes: int = MAX_ANNOTATION_BYTES,
+    then: Callable[[tuple[Annotation, ...], bool], Any] | None = None,
+) -> tuple[tuple[Annotation, ...], bool]:
+    """Undo ``previous`` and carry out ``planned``, as one undo step.
+
+    Returns the annotations made and whether ``max_bytes`` (of snapshot text,
+    :func:`~.core.snapshot.annotation_size`) cut the plan.  ``then(annotations,
+    truncated)`` runs inside the same undo step, after the edits (to store the
+    results that record them): an exception it raises reverts every edit.
+    """
+    items = list(planned)
+    with _transaction(view):
+        _clear(view, previous)
+        applied, truncated = _apply(view, items, max_bytes)
+        if then is not None:
+            then(applied, truncated)
+    return applied, truncated
 
 
 # ------------------------------------------------------------------ metadata
 
 
 def _query(view: Any, key: str) -> Any:
+    """The metadata stored under ``key`` (None when there is none).
+
+    Reading a stored value can fail inside Binary Ninja (an unsupported type,
+    data nested too deeply): that is a :class:`ParseError`, so the commands
+    that remove unreadable data can still do so.
+    """
     try:
         return view.query_metadata(key)
     except KeyError:
         return None
+    except Exception as exc:
+        raise ParseError(f"the stored {key} cannot be read ({type(exc).__name__})") from None
 
 
 def remove_metadata(view: Any, key: str) -> None:
@@ -2469,7 +2674,11 @@ def load_snapshot(view: Any) -> Snapshot | None:
 
 
 def store_snapshot(view: Any, snapshot: Snapshot) -> Snapshot:
-    """Store ``snapshot`` (reduced if needed so it can be read back); return what was stored."""
+    """Store ``snapshot`` (reduced if needed so it can be read back); return what was stored.
+
+    Nothing is stored when even the reduced snapshot could not be read back
+    (:class:`~.core.errors.ModelError` from :func:`~.core.snapshot.fit_snapshot`).
+    """
     stored, text = fit_snapshot(snapshot)
     view.store_metadata(SNAPSHOT_KEY, text)
     return stored
@@ -2490,11 +2699,14 @@ def store_view_rules(view: Any, text: str) -> None:
 
 
 def load_rules_origin(view: Any) -> str:
-    """Where the view's stored rules came from ("" when unknown)."""
-    raw = _query(view, RULES_ORIGIN_KEY)
+    """Where the view's stored rules came from ("" when unknown or unreadable: it is informational only)."""
+    try:
+        raw = _query(view, RULES_ORIGIN_KEY)
+    except ParseError:
+        return ""
     if not isinstance(raw, str):
         return ""
-    return _CONTROL.sub("?", raw)[:4096]
+    return _CONTROL.sub("?", raw[:4096])
 
 
 def store_rules_origin(view: Any, text: str) -> None:
@@ -2512,11 +2724,15 @@ def load_manual_sources(view: Any) -> tuple[ManualSource, ...]:
 
 
 def store_manual_sources(view: Any, sources: Iterable[ManualSource]) -> None:
+    """Store ``sources`` (none: remove the key); :class:`DataflowError` when they could not be read back."""
     items = tuple(sources)
     if not items:
         remove_metadata(view, MANUAL_KEY)
-    else:
-        view.store_metadata(MANUAL_KEY, dump_manual_sources(items))
+        return
+    text = dump_manual_sources(items)
+    if len(text) > MAX_MANUAL_BYTES:  # ASCII text: characters are bytes
+        raise DataflowError(f"too many manual sources to store in this view ({len(items)}); remove some first")
+    view.store_metadata(MANUAL_KEY, text)
 
 
 def load_manual_sinks(view: Any) -> tuple[ManualSink, ...]:
@@ -2527,8 +2743,12 @@ def load_manual_sinks(view: Any) -> tuple[ManualSink, ...]:
 
 
 def store_manual_sinks(view: Any, sinks: Iterable[ManualSink]) -> None:
+    """Store ``sinks`` (none: remove the key); :class:`DataflowError` when they could not be read back."""
     items = tuple(sinks)
     if not items:
         remove_metadata(view, MANUAL_SINKS_KEY)
-    else:
-        view.store_metadata(MANUAL_SINKS_KEY, dump_manual_sinks(items))
+        return
+    text = dump_manual_sinks(items)
+    if len(text) > MAX_MANUAL_BYTES:  # ASCII text: characters are bytes
+        raise DataflowError(f"too many manual sinks to store in this view ({len(items)}); remove some first")
+    view.store_metadata(MANUAL_SINKS_KEY, text)

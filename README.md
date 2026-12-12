@@ -13,7 +13,21 @@ calls and as instruction highlights in the color of the label, and are kept in
 the analysis database.
 
 The results are leads for manual review, not proof: the analysis is static and
-heuristic (see [Precision and limits](#precision-and-limits)).
+heuristic (see [Limitations](#limitations)).
+
+## Installation
+
+Install it from the Extension Manager (`Plugins > Manage Extensions`) once it
+is listed there, or clone (or copy) this repository into the Binary Ninja user
+plugin folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
+
+```
+git clone https://github.com/y637F9QQ2x/dataflow-labels
+```
+
+The folder name does not matter. It needs Binary Ninja build 10601 or later
+with Python 3.10 or newer. The plugin has no dependencies outside the Python
+standard library and makes no network connections.
 
 ## Quick start
 
@@ -123,10 +137,11 @@ Dataflow Labels: critical sink system (command execution): arg 0 <- network [fro
 
 ## Usage
 
-All commands are in the `Plugins > Dataflow Labels` menu; the address commands
-are also in the right-click menu.
+All commands are in the `Plugins > Dataflow Labels` menu (the rules commands
+in `Plugins > Dataflow Labels > Rules`); the address commands are also in the
+right-click menu.
 
-| Command | What it does |
+| Command (`Plugins > Dataflow Labels > ...`) | What it does |
 | --- | --- |
 | Run Propagation | Extracts MLIL SSA, propagates labels and checks sinks in a cancellable background task, then shows the report. The comments, highlights and tags of the previous run are removed first. Asks first when Binary Ninja's initial analysis is still running. |
 | Run Propagation from This Function | The same, limited to the current function and the functions it calls (directly or indirectly). Useful for triaging one input handler of a large binary. Its results replace the stored results, comments, highlights and tags of the previous run; when those come from a run over the whole binary it asks first. Sources in the callers of the function are not seen: label its parameters with *Add Source Here...* at its start. |
@@ -134,12 +149,12 @@ are also in the right-click menu.
 | Show Labels Here | Lists the labeled variables defined at the selected address, the labeled variables used there (for example a call's arguments), the labeled parameters at a function start, and its alerts with traces. |
 | Add Source Here... | Asks what gets the label (everything defined here; at a call, the memory an argument points to after the call; at a function start, a parameter or every parameter) and which label; on the next run it gets it. Warns when the current analysis has nothing to label there. |
 | Remove Sources Here | Removes the manual sources at this address. |
-| Mark Sink Here... | At a call, asks which argument (or every argument) must not receive labeled data and the severity; the next run reports it like a sink rule. Works for indirect calls too. |
+| Mark Sink Here... | At a call, asks which argument (or every argument) must not receive labeled data and the severity; the next run reports it like a sink rule. Works for indirect calls too. A call without arguments cannot be a sink. |
 | Remove Sinks Here | Removes the manual sinks at this address. |
 | Show Manual Sources and Sinks | Lists the manual sources and sinks of the view, with links, and notes sources whose label the active rules do not define. |
 | Clear Manual Sources... | Asks, then removes every manual source of the view. |
 | Clear Manual Sinks... | Asks, then removes every manual sink of the view. |
-| Clear Results | Restores the comments and highlights the last run replaced, removes its tags and deletes the stored results. A comment or highlight you changed after the run is left alone. |
+| Clear Results | Restores the comments and highlights the last run replaced, removes its tags and deletes the stored results. A comment or highlight you changed after the run is left alone. Results written by a newer version of Dataflow Labels are only removed after a confirmation (their comments, highlights and tags stay), and a run refuses to replace them. |
 | Export Alerts as JSON... | Saves the alerts of the last run, with traces, as JSON (format below). |
 | Export Report as Markdown... | Saves the report of the last run (every alert, plain addresses). |
 | Rules > Load Rules for This View... | Validates a rules file and stores a copy in the database; this view then uses it. |
@@ -157,29 +172,35 @@ many more there are; the exports contain all of them. Warnings in the report
 name the addresses and labels involved, for example the manual sources that
 labeled nothing.
 
+*Show Report*, *Show Labels Here*, *Clear Results* and the exports read the
+stored results in a cancellable background task. While a run or one of these
+commands works on a view, starting another of them says that Dataflow Labels
+is already working on it.
+
 Comments are added below an existing comment, never instead of it. An address
 is not commented when its existing comment and the new text together would
 exceed 65536 characters, or when the existing comment contains control
-characters other than tab and line breaks. The comments, highlights and tags
-a run adds are one undo step (removing those of the previous run is another
-one), and *Clear Results* is one undo step.
+characters other than tab and line breaks. A run removes the comments,
+highlights and tags of the previous run and adds its own in one undo step,
+together with storing its results (when they cannot be stored, nothing in the
+view changes), and *Clear Results* is one undo step.
 
 ## Settings
 
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `dataflow_labels.rulesFile` | empty | JSON rules file used by views without rules of their own. |
-| `dataflow_labels.addComments` | on | Comment every call where labeled data reaches a sink, with the labels and their origin. |
-| `dataflow_labels.highlightInstructions` | on | Highlight the instructions that define labeled variables and the calls that fill labeled buffers. When several labels meet, the one listed first in the rules wins. |
-| `dataflow_labels.addTags` | on | Add a `Dataflow Labels` tag at every alert site (Tags sidebar). |
-| `dataflow_labels.trackMemory` | off | Also model memory reached through pointers of unknown origin as one value per MLIL SSA memory version (see below). |
-| `dataflow_labels.addressTaint` | on | A value loaded through a labeled pointer or index gets that pointer's labels. |
-| `dataflow_labels.unknownCalls` | `propagate` | `propagate`: the result of a call to unanalyzed code gets the labels of all its arguments. `drop`: only rules label it. |
-| `dataflow_labels.unknownCallWrites` | off | A call to unanalyzed code that no propagator or `args` source describes writes the memory its pointer arguments point to (except parameters declared as pointers to `const`) with the labels of all its arguments, so `custom_copy(&dst, &src)` labels `dst`. More flows, more false positives. |
-| `dataflow_labels.maxFunctions` | 5000 | Analyze at most this many functions; when there are more, the ones closest in the call graph to calls of sources and sinks are kept. |
-| `dataflow_labels.maxIterations` | 5000000 | Stop after this many evaluations. A stopped run reports a subset of the labels a complete run would find (nothing extra, some may be missing) and says so in the report. |
-| `dataflow_labels.maxVariables` | 2000000 | Functions are admitted (closest to sources and sinks first) while their variables fit; calls to the others count as calls to unanalyzed code. |
-| `dataflow_labels.maxContexts` | 8 | Contexts summarized per function; further contexts share one merged context (more labels, never fewer). A call site whose arguments gain labels one after the other keeps using one context. |
+| Setting | Title | Default | Meaning |
+| --- | --- | --- | --- |
+| `dataflow_labels.rulesFile` | Rules File | empty | JSON rules file used by views without rules of their own. |
+| `dataflow_labels.addComments` | Comment Sink Calls | on | Comment every call where labeled data reaches a sink, with the labels and their origin. |
+| `dataflow_labels.highlightInstructions` | Highlight Labeled Instructions | on | Highlight the instructions that define labeled variables and the calls that fill labeled buffers. When several labels meet, the one listed first in the rules wins. |
+| `dataflow_labels.addTags` | Tag Alert Sites | on | Add a `Dataflow Labels` tag at every alert site (Tags sidebar). |
+| `dataflow_labels.trackMemory` | Track Labels Through Aliased Memory | off | Also model memory reached through pointers of unknown origin as one value per MLIL SSA memory version (see below). |
+| `dataflow_labels.addressTaint` | Propagate Through Addresses | on | A value loaded through a labeled pointer or index gets that pointer's labels. |
+| `dataflow_labels.unknownCalls` | Calls to Unanalyzed Code | `propagate` | `propagate`: the result of a call to unanalyzed code gets the labels of all its arguments. `drop`: only rules label it. |
+| `dataflow_labels.unknownCallWrites` | Unanalyzed Calls Write Through Pointers | off | A call to unanalyzed code that no propagator or `args` source describes writes the memory its pointer arguments point to (except parameters declared as pointers to `const`) with the labels of all its arguments, so `custom_copy(&dst, &src)` labels `dst`. More flows, more false positives. |
+| `dataflow_labels.maxFunctions` | Maximum Functions | 5000 | Analyze at most this many functions; when there are more, the ones closest in the call graph to calls of sources and sinks are kept. |
+| `dataflow_labels.maxIterations` | Maximum Iterations | 5000000 | Stop after this many evaluations. A stopped run reports a subset of the labels a complete run would find (nothing extra, some may be missing) and says so in the report. |
+| `dataflow_labels.maxVariables` | Maximum Variables | 2000000 | Functions are admitted (closest to sources and sinks first) while their variables fit; calls to the others count as calls to unanalyzed code. |
+| `dataflow_labels.maxContexts` | Contexts per Function | 8 | Contexts summarized per function; further contexts share one merged context (more labels, never fewer). A call site whose arguments gain labels one after the other keeps using one context. |
 
 ## Rules files
 
@@ -276,7 +297,7 @@ structure of pointers (`WSARecv`, `recvmsg`) label the structure, the buffers
 whose pointers were stored into it before the call (`wsabuf.buf = data`, also
 through `msg.msg_iov`) and the buffers that pointers loaded from it point to.
 
-## Precision and limits
+## Limitations
 
 * **Memory** is modelled per object (address-taken locals, globals, and what a
   pointer of unknown origin points to) and flow-sensitively inside a function:
@@ -291,7 +312,10 @@ through `msg.msg_iov`) and the buffers that pointers loaded from it point to.
   through the other, and calls whose arguments point into such memory, later
   in the function (more flows, more false positives). The memory reachable
   from a parameter is one value: a callee that writes `conn->buf` labels what
-  the caller's argument points to.
+  the caller's argument points to. In a function with very many paths through
+  its control flow graph (more than a fixed budget of searches can order), the
+  remaining memory accesses are ordered flow-insensitively (more labels, never
+  fewer); the report says when that happened.
 * **Pointers**: a pointer's value and the memory it points to are kept apart;
   passing the pointer to a call, returning it or storing it passes both.
   Without *Propagate Through Addresses*, a load only gets the labels of the
@@ -320,10 +344,14 @@ through `msg.msg_iov`) and the buffers that pointers loaded from it point to.
   cancelled run stores nothing and leaves the previous results in place.
 * **Traces** show one path per label (there may be others), with at most 64
   steps.
-* At most 250000 labeled variables and 250000 annotations are kept per run.
-  Stored results larger than 48 MiB are reduced so they can be read back:
-  traces first, then the stored list of labeled variables, and as a last
-  resort the least severe alerts. The report says when that happened.
+* At most 250000 labeled variables, 250000 annotations and 100000 alerts (the
+  most severe ones) are kept per run, and the annotations of a run are kept
+  within 24 MiB of stored text (later instructions are not annotated). Stored
+  results larger than 48 MiB are reduced so they can be read back: traces
+  first, then the stored list of labeled variables, and as a last resort the
+  least severe alerts. The annotations are never dropped from the stored
+  results, because they record what the run changed in the view. The report
+  says when any of this happened.
 
 ## Exported JSON
 
@@ -365,11 +393,58 @@ may also have `writes` (the memory each argument points to after the call) and
 `kind` (for pseudo sites: `indirect-call`, `indirect-jump`, `store-address`,
 `load-address`).
 
-## Requirements
+## Prior art
 
-Binary Ninja build 10601 or later with Python 3.10 or newer. The plugin has no
-dependencies outside the Python standard library and makes no network
-connections.
+Static taint analysis of binaries has a long history, and the projects below
+did much of this work before Dataflow Labels existed. Many thanks to their
+authors for sharing their tools openly:
+
+- [Mole](https://github.com/cyber-defence-campus/mole) by Damian Pfammatter,
+  Daniel Hulliger and Sergio Paganoni (Apache-2.0), published by the
+  Cyber-Defence Campus of armasuisse S+T, is a Binary Ninja plugin that finds
+  paths between user-defined source and sink functions by backward slicing of
+  MLIL SSA variables, as the basis of a static taint analysis. It is the
+  closest existing tool, and it offers path exploration features (path
+  grouping, side-by-side comparison, call graphs, headless runs, AI-assisted
+  path analysis) that this extension does not have.
+- [Format String Finder](https://github.com/Vasco-jofra/format-string-finder-binja)
+  by jofra (MIT) is a Binary Ninja plugin that traces where the format
+  argument of printf-like functions comes from and reports format string
+  vulnerabilities.
+- [Instruction Slicer](https://github.com/c3r34lk1ll3r/Instruction_Slicer) by
+  Andrea Ferraris (MIT) highlights forward and backward slices over MLIL in
+  Binary Ninja.
+- [Taint_Muggle](https://github.com/leehahoon/Taint_Muggle) by leehahoon (no
+  license stated) tracks variables forward and backward over MLIL SSA in
+  Binary Ninja, from user-specified source functions to calls such as
+  `printf`.
+- [cwe_checker](https://github.com/fkie-cad/cwe_checker) by Fraunhofer FKIE
+  (LGPL-3.0) detects common bug classes (CWEs) in binaries with analyses that
+  range from heuristics to abstract-interpretation-based data-flow analysis
+  over Ghidra's P-Code.
+- [BinAbsInspector](https://github.com/KeenSecurityLab/BinAbsInspector) by
+  Tencent Keen Security Lab (GPL-3.0) is a static analyzer, based on abstract
+  interpretation over Ghidra's P-Code, that scans binaries for
+  vulnerabilities.
+- [CTADL](https://github.com/sandialabs/ctadl) by Sandia National
+  Laboratories (Apache-2.0) is a static taint analysis tool (Compositional
+  Taint Analysis in DataLog) that finds data flow paths between
+  user-designated sources and sinks in Java and Android programs and in
+  Ghidra P-Code.
+- [angr](https://github.com/angr/angr) by the angr project (BSD-2-Clause) is
+  a binary analysis platform with static data-flow analyses such as reaching
+  definitions and data dependence graphs.
+
+No code from these projects is used; this implementation follows the public
+Binary Ninja MLIL and Python API documentation, and its propagation is the
+textbook worklist formulation of a forward data-flow analysis. The built-in
+rules were written for this extension from the documented prototypes of the
+library and system functions they name (C runtime, POSIX, Win32, OpenSSL and
+others); they are not taken from the rule sets or configuration files of
+these projects. Dataflow Labels
+is a modest, independent helper that covers a part of what these tools do,
+and it is not affiliated with or endorsed by these projects, their authors or
+Vector 35.
 
 ## Development
 
@@ -388,8 +463,20 @@ followed by `python -m coverage report` measures core coverage (the configured
 minimum is 90%). The Binary Ninja side (`bn_adapter.py`, `plugin.py`) is tested
 against a fake of the Binary Ninja API in `tests/fake_binaryninja`, which
 models the parts the plugin uses; the test suite does not run inside Binary
-Ninja.
+Ninja. `tests/test_api_conformance.py` compares that fake, and the calls the
+plugin makes, with the Python API sources of a local Binary Ninja
+installation (parsed, not imported) and is skipped when none is found.
+
+| Environment variable | Effect |
+| --- | --- |
+| `BN_PYTHON_API` | Directory containing the `binaryninja` Python package to check the fake against (default: the usual install locations). |
+| `DATAFLOW_LABELS_PERF=1` | Also run the opt-in performance test: the nesting check of a snapshot-sized (48 MiB) document is scanned in bounded windows. |
 
 ## License
 
-MIT, Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+`.github/workflows/release.yml` is the release workflow of Vector 35's
+[sample_plugin](https://github.com/Vector35/sample_plugin) (MIT license),
+copied unmodified as that repository invites plugin authors to do. No other
+third-party code or data is included.
+
+MIT, see [LICENSE](LICENSE).

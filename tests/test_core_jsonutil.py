@@ -1,14 +1,16 @@
-"""ByteReader, strict JSON loading and the schema helpers."""
+"""Strict JSON loading, the nesting check and the schema helpers (ByteReader: test_core_bytereader.py)."""
 
 from __future__ import annotations
 
 import json
+import os
 import random
+import re
 import time
 
 import pytest
 
-from dataflow_labels.core.bytereader import ByteReader
+from dataflow_labels.core import jsonutil
 from dataflow_labels.core.errors import ParseError
 from dataflow_labels.core.jsonutil import (
     MAX_ADDRESS,
@@ -25,62 +27,6 @@ from dataflow_labels.core.jsonutil import (
     format_address,
     load_json,
 )
-
-# ----------------------------------------------------------------- ByteReader
-
-
-def test_byte_reader_reads_in_bounds():
-    reader = ByteReader(bytearray(b"\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10"))
-    assert reader.size == 16 and reader.offset == 0 and reader.remaining == 16 and not reader.at_end()
-    assert reader.peek(2) == b"\x01\x02" and reader.offset == 0
-    assert reader.startswith(b"\x01\x02") and not reader.startswith(b"\x02")
-    assert reader.u8() == 1
-    assert reader.u16le() == 0x0302
-    assert reader.u32le() == 0x07060504
-    assert reader.u64le() == 0x0F0E0D0C0B0A0908
-    assert reader.remaining == 1 and reader.peek(10) == b"\x10"
-    reader.skip(1)
-    assert reader.at_end() and reader.rest() == b"" and reader.read(0) == b""
-    assert ByteReader(memoryview(b"ab")).rest() == b"ab"
-
-
-def test_byte_reader_reports_truncation_with_offsets():
-    reader = ByteReader(b"\x01\x02\x03")
-    reader.skip(2)
-    with pytest.raises(ParseError) as info:
-        reader.u16le()
-    assert info.value.path == "@2" and "truncated" in str(info.value)
-    assert reader.offset == 2  # a failed read consumes nothing
-    for count in (-1, True, 1.0, "1", None):
-        with pytest.raises(ParseError):
-            reader.read(count)  # type: ignore[arg-type]
-        with pytest.raises(ParseError):
-            reader.peek(count)  # type: ignore[arg-type]
-    with pytest.raises(ParseError):
-        reader.startswith("\x01")  # type: ignore[arg-type]
-    with pytest.raises(ParseError):
-        ByteReader("text")  # type: ignore[arg-type]
-    with pytest.raises(ParseError):
-        ByteReader(b"").u8()
-    with pytest.raises(ParseError):
-        ByteReader(b"\x00" * 7).u64le()
-
-
-def test_byte_reader_fuzz():
-    rng = random.Random(42)
-    for _ in range(2000):
-        reader = ByteReader(bytes(rng.randrange(256) for _ in range(rng.randrange(0, 12))))
-        for _ in range(rng.randrange(1, 6)):
-            operation = rng.choice(["u8", "u16le", "u32le", "u64le", "read", "skip", "peek", "rest"])
-            try:
-                if operation in ("read", "skip", "peek"):
-                    getattr(reader, operation)(rng.randrange(-2, 10))
-                else:
-                    getattr(reader, operation)()
-            except ParseError:
-                pass
-            assert 0 <= reader.offset <= reader.size
-
 
 # ---------------------------------------------------------------- decode_text
 
@@ -179,6 +125,138 @@ def test_load_json_fuzz():
             load_json(data, max_bytes=1000, max_depth=4)
         except ParseError:
             pass
+
+
+# ------------------------------------------------------------- nesting check
+
+_OLD_ESCAPE = re.compile(r"\\.", re.DOTALL)
+_OLD_STRING = re.compile(r'"[^"]*"')
+_OLD_BRACKET = re.compile(r"[\[\]{}]")
+
+
+def _old_check_depth(text: str, max_depth: int, what: str) -> None:
+    """The nesting check of 1.0.0 (two regex passes over the whole text): the oracle for the windowed scan."""
+    if text.count("[") + text.count("{") <= max_depth:
+        return
+    scrubbed = _OLD_STRING.sub("", _OLD_ESCAPE.sub("", text))
+    depth = 0
+    for match in _OLD_BRACKET.finditer(scrubbed):
+        if match.group() in "[{":
+            depth += 1
+            if depth > max_depth:
+                raise ParseError(f"{what} is nested deeper than {max_depth} levels")
+        elif depth:
+            depth -= 1
+
+
+def _random_json(rng: random.Random, depth: int = 0):
+    kind = rng.randrange(6) if depth < 8 else rng.randrange(3)
+    if kind == 0:
+        return rng.randrange(-5, 5)
+    if kind == 1:
+        return "".join(rng.choice('ab"\\[]{}\n/') for _ in range(rng.randrange(0, 6)))
+    if kind == 2:
+        return rng.choice([None, True, False])
+    if kind in (3, 4):
+        return [_random_json(rng, depth + 1) for _ in range(rng.randrange(0, 3))]
+    return {"".join(rng.choice('k"\\[{') for _ in range(rng.randrange(0, 3))): _random_json(rng, depth + 1) for _ in range(rng.randrange(0, 3))}
+
+
+def _outcome(check, text: str, limit: int) -> str:
+    try:
+        check(text, limit, "document")
+    except ParseError:
+        return "deep"
+    return "ok"
+
+
+@pytest.mark.parametrize("window", [None, 3, 4, 5, 6, 7])
+def test_windowed_depth_check_agrees_with_the_old_scrubbing(window, monkeypatch):
+    """On JSON text both checks give the same answer, also when escapes, quotes and brackets straddle windows."""
+    if window is not None:
+        monkeypatch.setattr(jsonutil, "_DEPTH_WINDOW", window)
+    rng = random.Random(window or 1)
+    for _ in range(4000):
+        text = json.dumps(_random_json(rng), ensure_ascii=rng.random() < 0.5)
+        limit = rng.randrange(0, 6)
+        assert _outcome(jsonutil._check_depth, text, limit) == _outcome(_old_check_depth, text, limit), (text, limit)
+
+
+@pytest.mark.parametrize("window", [3, 4, 5, 6, 7])
+def test_window_boundaries_inside_strings_and_escapes(window, monkeypatch):
+    monkeypatch.setattr(jsonutil, "_DEPTH_WINDOW", window)
+    for prefix in range(window + 2):
+        pad = " " * prefix
+        # A backslash at the end of a window escapes the quote that starts the next one.
+        assert load_json(pad + '["\\"[[[[", "\\\\", "]]]"]', max_bytes=1000, max_depth=1) == ['"[[[[', "\\", "]]]"]
+        with pytest.raises(ParseError, match="nested deeper"):
+            load_json(pad + '[["\\\\"], [[1]]]', max_bytes=1000, max_depth=2)
+        assert load_json(pad + '[["\\\\"], [[1]]]', max_bytes=1000, max_depth=3) == [["\\"], [[1]]]
+
+
+def test_load_json_outcomes_match_the_old_check_on_the_fuzz_corpus(monkeypatch):
+    """The checks may differ only on text that is not JSON, which load_json rejects either way."""
+    rng = random.Random(42)
+    alphabet = b'{}[]",:0123456789-+.eEtrufalsn \\u\x00\xff\xc3\xa9'
+    corpus = [bytes(rng.choice(alphabet) for _ in range(rng.randrange(0, 40))) for _ in range(3000)]
+
+    def outcomes() -> list:
+        result = []
+        for data in corpus:
+            try:
+                result.append(("value", load_json(data, max_bytes=1000, max_depth=4)))
+            except ParseError:
+                result.append(("error", None))
+        return result
+
+    new = outcomes()
+    monkeypatch.setattr(jsonutil, "_check_depth", _old_check_depth)
+    assert new == outcomes()
+
+
+def test_no_depth_search_scans_more_than_one_window(monkeypatch):
+    """Every regex search of the nesting check is bounded by the window (here 64 characters)."""
+    monkeypatch.setattr(jsonutil, "_DEPTH_WINDOW", 64)
+    spans = []
+
+    class Recording:
+        def __init__(self, pattern):
+            self.pattern = pattern
+
+        def search(self, text, start, end):
+            spans.append(end - start)
+            return self.pattern.search(text, start, end)
+
+    monkeypatch.setattr(jsonutil, "_OUTSIDE", Recording(jsonutil._OUTSIDE))
+    monkeypatch.setattr(jsonutil, "_INSIDE", Recording(jsonutil._INSIDE))
+    text = json.dumps([{"k": ["x" * 500, "\\" * 300, '"' * 200]}] * 20)
+    assert load_json(text, max_bytes=1 << 20, max_depth=4) == json.loads(text)
+    assert spans and max(spans) <= 64
+
+
+@pytest.mark.skipif(os.environ.get("DATAFLOW_LABELS_PERF") != "1", reason="set DATAFLOW_LABELS_PERF=1 to run")
+def test_depth_check_on_a_48_mib_snapshot_is_windowed(monkeypatch):
+    """Opt-in: a snapshot-sized document is scanned with searches of at most one window each."""
+    spans = []
+
+    class Recording:
+        def __init__(self, pattern):
+            self.pattern = pattern
+
+        def search(self, text, start, end):
+            spans.append(end - start)
+            return self.pattern.search(text, start, end)
+
+    monkeypatch.setattr(jsonutil, "_OUTSIDE", Recording(jsonutil._OUTSIDE))
+    monkeypatch.setattr(jsonutil, "_INSIDE", Recording(jsonutil._INSIDE))
+    item = {"comment": "Dataflow Labels: critical sink system " + "x" * 200, "previous": [["a", 1]] * 10}
+    text = json.dumps([[item] * 1000] * 200)
+    assert len(text) >= 48 << 20
+    start = time.perf_counter()
+    jsonutil._check_depth(text, 32, "snapshot")
+    elapsed = time.perf_counter() - start
+    assert spans and max(spans) <= jsonutil._DEPTH_WINDOW
+    print(f"depth check of {len(text)} characters: {elapsed:.2f} s in {len(spans)} searches")
 
 
 def test_dump_json_is_canonical():

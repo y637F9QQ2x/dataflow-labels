@@ -100,6 +100,16 @@ def test_entry_point_matches_the_required_shape():
     assert isinstance(first, ast.ImportFrom) and first.level == 1
     assert first.module == "dataflow_labels.plugin" and [(a.name, a.asname) for a in first.names] == [("register", "_r")]
     assert isinstance(handler.handlers[0].type, ast.Name) and handler.handlers[0].type.id == "ImportError"
+    # Only a missing binaryninja (or no parent package) is tolerated: every other import failure is re-raised.
+    (except_clause,) = handler.handlers
+    guards = [node for node in except_clause.body if isinstance(node, ast.If)]
+    assert len(guards) == 1 and len(except_clause.body) == 1
+    (guard,) = guards
+    names = {node.id for node in ast.walk(guard.test) if isinstance(node, ast.Name)}
+    constants = {node.value for node in ast.walk(guard.test) if isinstance(node, ast.Constant)}
+    assert "__package__" in names and "binaryninja" in constants
+    assert len(guard.body) == 1 and isinstance(guard.body[0], ast.Raise) and guard.body[0].exc is None
+    assert not any(isinstance(node, ast.Pass) for node in ast.walk(except_clause))
 
 
 DANGEROUS_CALLS = {"eval", "exec", "compile", "__import__", "breakpoint", "input"}
@@ -120,15 +130,45 @@ DANGEROUS_MODULES = {
     "multiprocessing",
     "webbrowser",
     "importlib",
+    "asyncio",
 }
-DANGEROUS_OS = {"system", "popen", "spawnl", "spawnv", "execv", "execl", "startfile", "fork", "remove", "unlink", "rmdir"}
+DANGEROUS_OS = {
+    "system",
+    "popen",
+    "spawnl",
+    "spawnle",
+    "spawnlp",
+    "spawnlpe",
+    "spawnv",
+    "spawnve",
+    "spawnvp",
+    "spawnvpe",
+    "execv",
+    "execve",
+    "execvp",
+    "execvpe",
+    "execl",
+    "execle",
+    "execlp",
+    "execlpe",
+    "posix_spawn",
+    "posix_spawnp",
+    "startfile",
+    "fork",
+    "forkpty",
+    "remove",
+    "unlink",
+    "rmdir",
+}
 
 
 @pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
 def test_no_dynamic_code_processes_or_network(path):
     tree = _tree(path)
-    for level, module, _ in _imports(tree):
+    for level, module, names in _imports(tree):
         assert level or module.split(".")[0] not in DANGEROUS_MODULES, f"{_rel(path)} imports {module}"
+        if not level and module == "os":
+            assert not set(names) & DANGEROUS_OS, f"{_rel(path)} imports {set(names) & DANGEROUS_OS} from os"
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             func = node.func
@@ -213,6 +253,19 @@ def test_modules_with_code_use_postponed_annotations(path):
         and any(alias.name == "annotations" for alias in node.names)
     ]
     assert future, f"{_rel(path)} lacks 'from __future__ import annotations'"
+
+
+INVISIBLE = {0x2028: "LINE SEPARATOR", 0x2029: "PARAGRAPH SEPARATOR", 0xFEFF: "ZERO WIDTH NO-BREAK SPACE", 0x200B: "ZERO WIDTH SPACE"}
+
+
+@pytest.mark.parametrize("path", PACKAGE_FILES, ids=_rel)
+def test_sources_have_no_invisible_characters(path):
+    """Invisible code points in code are lost to editors, diffs and formatters: write them as escapes."""
+    with open(path, encoding="utf-8", newline="") as handle:
+        text = handle.read()
+    for number, line in enumerate(text.split("\n"), 1):
+        for char in line:
+            assert ord(char) not in INVISIBLE, f"{_rel(path)}:{number} contains a literal {INVISIBLE[ord(char)]}"
 
 
 def test_the_fake_api_is_the_one_under_test():

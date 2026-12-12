@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 
 import pytest
 
@@ -12,8 +14,8 @@ import binaryninja as bn
 from dataflow_labels import bn_adapter as adapter
 from dataflow_labels import plugin as plugin_module
 from dataflow_labels.core.reporter import from_json
-from dataflow_labels.core.rules import ManualSource, default_rules, dump_rules, parse_rules
-from dataflow_labels.core.snapshot import Snapshot
+from dataflow_labels.core.rules import ManualSink, ManualSource, default_rules, dump_rules, parse_rules
+from dataflow_labels.core.snapshot import Snapshot, decode_snapshot
 
 MAIN, HELPER = 0x401000, 0x401100
 
@@ -513,6 +515,9 @@ def test_ui_helpers_tolerate_a_missing_or_broken_ui(plugin, monkeypatch):
     monkeypatch.delattr(bn, "execute_on_main_thread")
     plugin._on_main_thread(lambda: calls.append(1))
     assert calls == [1]
+    assert plugin._on_main_thread_and_wait(lambda: 5) == 5
+    monkeypatch.delattr(bn, "execute_on_main_thread_and_wait")
+    assert plugin._on_main_thread_and_wait(lambda: 6) == 6
 
     def broken():
         raise RuntimeError("no UI")
@@ -521,3 +526,285 @@ def test_ui_helpers_tolerate_a_missing_or_broken_ui(plugin, monkeypatch):
     assert plugin._ui_enabled() is False
     plugin._message("headless")
     assert bn.message_boxes == []
+
+
+# ------------------------------------------------------------ storing results
+
+
+def _view_state(view) -> tuple:
+    """Comments, highlights and tags of every function and the view, comparable across runs."""
+    functions = []
+    for func in view.functions:
+        tags = {address: sorted(tag.data for tag in items) for address, items in func.tags.items() if items}
+        functions.append((func.start, dict(func.comments), {k: repr(v) for k, v in func.highlights.items()}, tags))
+    return tuple(functions), dict(view.comments)
+
+
+def test_alerts_beyond_the_stored_limit_keep_the_most_severe(plugin, sample_view, monkeypatch):
+    from dataflow_labels.core import analysis as analysis_module
+    from dataflow_labels.core import snapshot as snapshot_module
+
+    monkeypatch.setattr(analysis_module, "MAX_SNAPSHOT_ALERTS", 1)
+    monkeypatch.setattr(snapshot_module, "MAX_SNAPSHOT_ALERTS", 1)
+    run("Run Propagation", sample_view)
+    snapshot = adapter.load_snapshot(sample_view)
+    assert [alert.site.callee_name for alert in snapshot.alerts] == ["system"]  # critical; the high printf alert went
+    assert snapshot.stat("alerts_truncated") == 1 and snapshot.stat("alerts") == 1
+    assert "too many alerts to store; the 1 least severe alert was dropped" in bn.reports[-1]["plaintext"]
+    main = sample_view.get_function_at(MAIN)
+    assert main.comments[0x401008].startswith("Dataflow Labels: critical") and 0x401010 not in main.comments
+
+
+def test_the_rules_statistic_is_cleaned(plugin, sample_view, monkeypatch):
+    """A Rules File setting with a line break (or another control character) still gives storable results."""
+    rules = dump_rules(default_rules()).encode("utf-8")
+    monkeypatch.setattr(plugin, "_read_file", lambda path, limit: rules)
+    bn.Settings().set_string("dataflow_labels.rulesFile", "rules\nfile\x7f.json")
+    run("Run Propagation", sample_view)
+    snapshot = adapter.load_snapshot(sample_view)
+    assert snapshot.stat("rules") == "rules file rules?file?.json" and len(snapshot.alerts) == 2
+    assert bn.logs("info", "2 alerts")
+
+
+def test_a_failed_store_leaves_the_view_as_it_was(plugin, sample_view, monkeypatch):
+    run("Run Propagation", sample_view)
+    before, stored = _view_state(sample_view), sample_view.metadata[adapter.SNAPSHOT_KEY]
+    assert before[0][0][1]  # the first run commented main
+    events = len(sample_view.file.events)
+
+    def fail(view, snapshot):
+        raise RuntimeError("the database is read-only")
+
+    monkeypatch.setattr(adapter, "store_snapshot", fail)
+    bn.Settings().set_bool("dataflow_labels.addTags", False)
+    run("Run Propagation", sample_view)
+    assert "Propagation failed" in last_message() and bn.logs("error", "read-only")
+    assert _view_state(sample_view) == before and sample_view.metadata[adapter.SNAPSHOT_KEY] == stored
+    assert [event for event, _ in sample_view.file.events[events:]] == ["begin", "revert"]
+    assert not plugin._BUSY
+
+
+def test_a_run_is_one_undo_step(plugin, sample_view):
+    """Removing the previous run's annotations and adding the new ones is one undo group, so one undo restores them."""
+    empty = _view_state(sample_view)
+    run("Run Propagation", sample_view)
+    first = _view_state(sample_view)
+    assert first != empty
+    settings = bn.Settings()
+    settings.set_bool("dataflow_labels.addTags", False)
+    settings.set_bool("dataflow_labels.highlightInstructions", False)
+    run("Run Propagation", sample_view)
+    second = _view_state(sample_view)
+    assert second not in (first, empty)
+    assert [event for event, _ in sample_view.file.events] == ["begin", "commit", "begin", "commit"]
+    assert sample_view.undo() and _view_state(sample_view) == first
+    assert sample_view.undo() and _view_state(sample_view) == empty
+
+
+def test_results_the_validation_rejects_change_nothing(plugin, sample_view, monkeypatch):
+    run("Run Propagation", sample_view)
+    before, stored = _view_state(sample_view), sample_view.metadata[adapter.SNAPSHOT_KEY]
+    events = len(sample_view.file.events)
+    request = plugin.build_request(sample_view)
+    request = plugin.RunRequest(**{**request.__dict__, "scope": "x" * 2000, "settings": (("bad key", 1),)})
+    with pytest.raises(plugin.DataflowError):
+        plugin.run_propagation(sample_view, request)
+    assert _view_state(sample_view) == before and sample_view.metadata[adapter.SNAPSHOT_KEY] == stored
+    assert len(sample_view.file.events) == events  # no undo group was even opened
+
+
+# --------------------------------------------------------- stored data errors
+
+
+@pytest.mark.parametrize("error", [RecursionError, TypeError])
+def test_metadata_binary_ninja_cannot_read_can_be_removed(plugin, sample_view, monkeypatch, error):
+    run("Run Propagation", sample_view)
+    sample_view.store_metadata(adapter.MANUAL_KEY, "stored")
+    sample_view.store_metadata(adapter.MANUAL_SINKS_KEY, "stored")
+    broken = {adapter.SNAPSHOT_KEY, adapter.MANUAL_KEY, adapter.MANUAL_SINKS_KEY}
+    original = sample_view.query_metadata
+
+    def query(key):
+        if key in broken:
+            raise error("cannot convert the stored value")
+        return original(key)
+
+    monkeypatch.setattr(sample_view, "query_metadata", query)
+    run("Clear Results", sample_view)
+    assert adapter.SNAPSHOT_KEY not in sample_view.metadata
+    assert last_message() == "Removed the unreadable results; their comments, highlights and tags could not be restored."
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
+    run("Clear Manual Sources...", sample_view)
+    assert adapter.MANUAL_KEY not in sample_view.metadata and last_message() == "Removed the unreadable manual-source data."
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
+    run("Clear Manual Sinks...", sample_view)
+    assert adapter.MANUAL_SINKS_KEY not in sample_view.metadata and last_message() == "Removed the unreadable manual-sink data."
+    broken.discard(adapter.MANUAL_KEY)
+    broken.discard(adapter.MANUAL_SINKS_KEY)
+    run("Run Propagation", sample_view)
+    assert bn.logs("warn", "the previous results are unreadable")
+    assert len(decode_snapshot(sample_view.metadata[adapter.SNAPSHOT_KEY]).alerts) == 2
+
+
+def _as_newer_version(view) -> str:
+    document = json.loads(view.metadata[adapter.SNAPSHOT_KEY])
+    document["version"] = 2
+    document["added_later"] = {"x": 1}
+    text = json.dumps(document, sort_keys=True, separators=(",", ":"))
+    view.store_metadata(adapter.SNAPSHOT_KEY, text)
+    return text
+
+
+def test_results_of_a_newer_version_are_kept(plugin, sample_view):
+    run("Run Propagation", sample_view)
+    newer = _as_newer_version(sample_view)
+    state = _view_state(sample_view)
+    events, started = len(sample_view.file.events), len(bn.BackgroundTaskThread.started)
+    run("Run Propagation", sample_view)
+    assert last_message() == plugin.NEWER_RESULTS and bn.message_boxes[-1]["icon"] == bn.MessageBoxIcon.ErrorIcon
+    assert sample_view.metadata[adapter.SNAPSHOT_KEY] == newer and _view_state(sample_view) == state
+    assert len(sample_view.file.events) == events and len(bn.BackgroundTaskThread.started) == started + 1
+    run("Show Report", sample_view)
+    assert last_message() == plugin.NEWER_RESULTS
+    run("Clear Results", sample_view)  # the question's default answer is no
+    assert "written by a newer Dataflow Labels" in bn.message_boxes[-1]["text"]
+    assert sample_view.metadata[adapter.SNAPSHOT_KEY] == newer
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)
+    run("Clear Results", sample_view)
+    assert adapter.SNAPSHOT_KEY not in sample_view.metadata and _view_state(sample_view) == state
+    assert last_message() == "Removed the results of the newer version; their comments, highlights and tags stay in place."
+    assert not plugin._replaces_full_run(sample_view) and not plugin._BUSY
+
+
+# ------------------------------------------------------------------ menus
+
+
+def test_menu_checks_match_the_stored_entries(plugin, sample_view):
+    def old_source_check(address):
+        return any(source.address == address for source in adapter.load_manual_sources(sample_view))
+
+    def old_sink_check(address):
+        return any(sink.address == address for sink in adapter.load_manual_sinks(sample_view))
+
+    addresses = (0x10, 0x100, 0x1000, 0x401004, 0x40100C, 0x40100, 0x4010040)
+    for sources, sinks in (
+        ((), ()),
+        ((ManualSource(0x10, "network"), ManualSource(0x40100C, "file", "arg", 1)), (ManualSink(0x100), ManualSink(0x401004, (0,)))),
+        ((ManualSource(0x1000, "network", "param", 2),), (ManualSink(0x40100C, (), "low", "a name"),)),
+    ):
+        adapter.store_manual_sources(sample_view, sources)
+        adapter.store_manual_sinks(sample_view, sinks)
+        for address in addresses:
+            assert valid("Remove Sources Here", sample_view, address) == old_source_check(address), (sources, address)
+            assert valid("Remove Sinks Here", sample_view, address) == old_sink_check(address), (sinks, address)
+
+
+def test_reload_check_reads_little_of_a_huge_origin(plugin, sample_view):
+    adapter.store_view_rules(sample_view, '{"version": 1}')
+    sample_view.store_metadata(adapter.RULES_ORIGIN_KEY, json.dumps({"path": "/x/rules.json", "loaded": "now"}) + " " * 50_000_000)
+    start = time.perf_counter()
+    assert valid("Rules\\Reload Rules for This View", sample_view) is True
+    # Generous bound: catches a regex over the whole stored text again, not slow shared CI runners.
+    assert time.perf_counter() - start < 30.0
+
+
+# ------------------------------------------------------------------- rules files
+
+
+def test_rules_files_must_be_regular_files(plugin, tmp_path):
+    with pytest.raises(plugin.DataflowError) as info:
+        plugin._read_file(str(tmp_path), 100)
+    # POSIX opens a directory and fstat says it is no regular file; Windows refuses to open it.
+    assert "is not a regular file" in str(info.value) or "cannot read" in str(info.value)
+    if os.name != "nt":
+        assert "is not a regular file" in str(info.value)
+    path = tmp_path / "rules.json"
+    path.write_bytes(b'{"version": 1}')
+    assert plugin._read_file(str(path), 100) == b'{"version": 1}'
+    with pytest.raises(plugin.DataflowError, match="larger than 10 bytes"):
+        plugin._read_file(str(path), 10)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="FIFOs are POSIX-only")
+def test_a_fifo_as_the_rules_file_does_not_block(plugin, tmp_path):
+    fifo = tmp_path / "rules.fifo"
+    os.mkfifo(fifo)
+    outcome = []
+
+    def read() -> None:
+        try:
+            plugin._read_file(str(fifo), 100)
+        except plugin.DataflowError as exc:
+            outcome.append(str(exc))
+
+    worker = threading.Thread(target=read, daemon=True)
+    worker.start()
+    worker.join(10)
+    assert not worker.is_alive() and outcome and "is not a regular file" in outcome[0]
+
+
+# ---------------------------------------------------------- background commands
+
+
+def test_slow_commands_run_in_background_tasks(plugin, sample_view, tmp_path):
+    run("Run Propagation", sample_view)
+    bn.BackgroundTaskThread.started.clear()
+    bn.queue_answers("get_save_filename_input", str(tmp_path / "a.json"), str(tmp_path / "r.md"))
+    for name, args in (
+        ("Show Report", ()),
+        ("Show Labels Here", (0x401004,)),
+        ("Export Alerts as JSON...", ()),
+        ("Export Report as Markdown...", ()),
+        ("Clear Results", ()),
+    ):
+        count = len(bn.BackgroundTaskThread.started)
+        run(name, sample_view, *args)
+        tasks = bn.BackgroundTaskThread.started[count:]
+        assert len(tasks) == 1 and type(tasks[0]).__name__ == "_CommandTask", name
+        assert tasks[0].can_cancel and tasks[0].finished and not plugin._BUSY, name
+    assert (tmp_path / "a.json").is_file() and (tmp_path / "r.md").is_file()
+    assert adapter.SNAPSHOT_KEY not in sample_view.metadata
+    assert plugin._acquire(sample_view)
+    for name, args in (("Show Report", ()), ("Show Labels Here", (0x10,)), ("Export Alerts as JSON...", ())):
+        count = len(bn.BackgroundTaskThread.started)
+        run(name, sample_view, *args)
+        assert "already working" in last_message() and len(bn.BackgroundTaskThread.started) == count, name
+    plugin._release(sample_view)
+
+
+def test_a_failing_command_task_is_reported(plugin, sample_view, monkeypatch):
+    run("Run Propagation", sample_view)
+
+    def explode(view, snapshot):
+        raise RuntimeError("renderer broke")
+
+    monkeypatch.setattr(plugin, "_show_results", explode)
+    run("Show Report", sample_view)
+    assert last_message() == "The command failed; see the log for details." and bn.logs("error", "show_report failed")
+    assert not plugin._BUSY
+
+
+def test_the_full_run_check_reads_the_stored_text(plugin, sample_view):
+    def decoded_answer() -> bool:
+        try:
+            snapshot = adapter.load_snapshot(sample_view)
+        except plugin.DataflowError:
+            return False
+        return snapshot is not None and not snapshot.stat("scope", "")
+
+    assert plugin._replaces_full_run(sample_view) is decoded_answer() is False  # no results
+    run("Run Propagation", sample_view)
+    assert plugin._replaces_full_run(sample_view) is decoded_answer() is True
+    bn.queue_answers("show_message_box", bn.MessageBoxButtonResult.YesButton)  # replace the whole-binary results
+    run("Run Propagation from This Function", sample_view, sample_view.get_function_at(HELPER))
+    assert adapter.load_snapshot(sample_view).stat("scope") == "helper (0x401100)"
+    assert plugin._replaces_full_run(sample_view) is decoded_answer() is False
+    for raw in ("garbage", "{}", 5, b"bytes"):
+        sample_view.store_metadata(adapter.SNAPSHOT_KEY, raw)
+        assert plugin._replaces_full_run(sample_view) is decoded_answer() is False
+    # A "scope" inside any string (here a comment) is escaped, so only the statistic counts.
+    run("Run Propagation", sample_view)
+    text = sample_view.metadata[adapter.SNAPSHOT_KEY]
+    sample_view.store_metadata(adapter.SNAPSHOT_KEY, text.replace('"comment":"Dataflow Labels:', '"comment":"\\"scope\\": Dataflow Labels:', 1))
+    assert '\\"scope\\":' in sample_view.metadata[adapter.SNAPSHOT_KEY]
+    assert plugin._replaces_full_run(sample_view) is decoded_answer() is True

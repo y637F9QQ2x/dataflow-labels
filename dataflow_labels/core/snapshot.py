@@ -5,6 +5,10 @@ A :class:`Snapshot` holds the labeled variables, the alerts, the annotations
 before, and run statistics.  :func:`encode_snapshot` writes it as compact JSON
 and :func:`decode_snapshot` reads it back strictly:
 ``decode_snapshot(encode_snapshot(s)) == s``.
+
+The encoding is built from one JSON fragment per item (label, variable, alert,
+annotation), so :func:`fit_snapshot` can size reduced versions arithmetically
+and encode each item only once.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
-from .errors import DataflowError, ModelError, ParseError
+from .errors import DataflowError, ModelError, NewerFormatError, ParseError
 from .jsonutil import (
     child,
     expect_bool,
@@ -44,7 +48,9 @@ from .sinks import SinkAlert, severity_rank
 
 __all__ = [
     "HIGHLIGHT_STYLES",
+    "MAX_ANNOTATION_BYTES",
     "MAX_COMMENT_LENGTH",
+    "MAX_SNAPSHOT_ALERTS",
     "MAX_SNAPSHOT_ANNOTATIONS",
     "MAX_SNAPSHOT_BYTES",
     "MAX_SNAPSHOT_VARIABLES",
@@ -53,6 +59,7 @@ __all__ = [
     "HighlightSpec",
     "LabeledVar",
     "Snapshot",
+    "annotation_size",
     "decode_snapshot",
     "encode_snapshot",
     "fit_snapshot",
@@ -61,6 +68,12 @@ __all__ = [
 SNAPSHOT_FORMAT = "dataflow-labels-snapshot"
 FORMAT_VERSION = 1
 MAX_SNAPSHOT_BYTES = 48 << 20
+MAX_ANNOTATION_BYTES = MAX_SNAPSHOT_BYTES // 2
+"""The annotations of a run are kept within this many encoded bytes (:func:`annotation_size`).
+
+The rest of a snapshot (labels, statistics) is small, so :func:`fit_snapshot`
+can always fit such a snapshot by dropping labeled variables and alerts.
+"""
 MAX_SNAPSHOT_VARIABLES = 250_000
 MAX_SNAPSHOT_ALERTS = 100_000
 MAX_SNAPSHOT_ANNOTATIONS = 250_000
@@ -366,31 +379,104 @@ def _annotation_from_dict(value: Any, path: str) -> Annotation:
         raise ParseError(str(exc), path) from None
 
 
+def _dumps(value: Any) -> str:
+    """Compact JSON text with the options every snapshot fragment uses (sorted keys, ASCII only)."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+
+
+def annotation_size(item: Annotation) -> int:
+    """The bytes ``item`` adds to an encoded snapshot: its JSON text and a separating comma."""
+    if not isinstance(item, Annotation):
+        raise ModelError(f"expected an Annotation, not {type(item).__name__}")
+    return len(_dumps(_annotation_to_dict(item))) + 1
+
+
+def _strip_traces(alert: SinkAlert) -> SinkAlert:
+    if not alert.traces:
+        return alert
+    return SinkAlert(alert.site, alert.rule, alert.labels_at_site, alert.param_labels)
+
+
+class _Fragments:
+    """The JSON text of each item of a snapshot, encoded once.
+
+    ``traced[i]`` is alert ``i`` as it is, ``bare[i]`` the same alert
+    without traces (only computed with ``bare=True``).
+    """
+
+    __slots__ = ("labels", "variables", "traced", "bare", "annotations")
+
+    def __init__(self, snapshot: Snapshot, *, bare: bool = True) -> None:
+        position = {label: index for index, label in enumerate(snapshot.labels)}
+        self.labels = [_dumps(label_to_dict(label)) for label in snapshot.labels]
+        self.variables = [
+            _dumps(
+                [
+                    format_address(item.var.func),
+                    item.var.name,
+                    item.var.version,
+                    None if item.address is None else format_address(item.address),
+                    sorted(position[label] for label in item.labels),
+                ]
+            )
+            for item in snapshot.variables
+        ]
+        self.traced = [_dumps(alert_to_dict(alert)) for alert in snapshot.alerts]
+        self.bare = (
+            [_dumps(alert_to_dict(_strip_traces(alert))) if alert.traces else text for alert, text in zip(snapshot.alerts, self.traced)]
+            if bare
+            else []
+        )
+        self.annotations = [_dumps(_annotation_to_dict(item)) for item in snapshot.annotations]
+
+
+def _document_text(
+    alerts: list[str], annotations: list[str], labels: list[str], stats: str, variables: list[str], truncated: bool
+) -> str:
+    """The snapshot document from its fragments, byte for byte what ``json.dumps(document, sort_keys=True, ...)`` writes."""
+    return "".join(
+        (
+            '{"alerts":[',
+            ",".join(alerts),
+            '],"annotations":[',
+            ",".join(annotations),
+            '],"format":',
+            _dumps(SNAPSHOT_FORMAT),
+            ',"labels":[',
+            ",".join(labels),
+            '],"stats":',
+            stats,
+            ',"variables":[',
+            ",".join(variables),
+            '],"variables_truncated":',
+            "true" if truncated else "false",
+            ',"version":',
+            _dumps(FORMAT_VERSION),
+            "}",
+        )
+    )
+
+
+def _joined(total: int, count: int) -> int:
+    """The length of ``count`` fragments of ``total`` characters joined with commas."""
+    return total + max(count - 1, 0)
+
+
+def _prefix_sums(texts: list[str]) -> list[int]:
+    sums = [0]
+    for text in texts:
+        sums.append(sums[-1] + len(text))
+    return sums
+
+
 def encode_snapshot(snapshot: Snapshot) -> str:
     """Compact JSON text of ``snapshot`` (one line, sorted keys)."""
     if not isinstance(snapshot, Snapshot):
         raise ModelError(f"expected a Snapshot, not {type(snapshot).__name__}")
-    position = {label: index for index, label in enumerate(snapshot.labels)}
-    document = {
-        "format": SNAPSHOT_FORMAT,
-        "version": FORMAT_VERSION,
-        "labels": [label_to_dict(label) for label in snapshot.labels],
-        "variables": [
-            [
-                format_address(item.var.func),
-                item.var.name,
-                item.var.version,
-                None if item.address is None else format_address(item.address),
-                sorted(position[label] for label in item.labels),
-            ]
-            for item in snapshot.variables
-        ],
-        "variables_truncated": snapshot.variables_truncated,
-        "alerts": [alert_to_dict(alert) for alert in snapshot.alerts],
-        "annotations": [_annotation_to_dict(item) for item in snapshot.annotations],
-        "stats": dict(snapshot.stats),
-    }
-    return json.dumps(document, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False)
+    parts = _Fragments(snapshot, bare=False)
+    return _document_text(
+        parts.traced, parts.annotations, parts.labels, _dumps(dict(snapshot.stats)), parts.variables, snapshot.variables_truncated
+    )
 
 
 def fit_snapshot(snapshot: Snapshot, max_bytes: int = MAX_SNAPSHOT_BYTES) -> tuple[Snapshot, str]:
@@ -399,55 +485,114 @@ def fit_snapshot(snapshot: Snapshot, max_bytes: int = MAX_SNAPSHOT_BYTES) -> tup
     Traces go first (kept for the first alerts as long as possible), then
     labeled variables (``variables_truncated``), and as a last resort the
     least severe alerts.  The statistic ``snapshot_reduced`` records what was
-    dropped.
+    dropped.  Annotations are never dropped (they record what the plugin
+    changed in the view): when they alone do not fit, :class:`ModelError` is
+    raised instead of returning text that could not be read back.
+
+    Every item is encoded once; the size of each reduced version is computed
+    from the lengths of the fragments.
     """
-    text = encode_snapshot(snapshot)
-    if len(text) <= max_bytes:
-        return snapshot, text
-    alerts = list(snapshot.alerts)
-    variables = list(snapshot.variables)
+    if not isinstance(snapshot, Snapshot):
+        raise ModelError(f"expected a Snapshot, not {type(snapshot).__name__}")
+    parts = _Fragments(snapshot)
+    stats_texts: dict[tuple[str, ...], str] = {}
+
+    def stats_text(reduced: list[str]) -> str:
+        key = tuple(reduced)
+        text = stats_texts.get(key)
+        if text is None:
+            text = stats_texts[key] = _dumps(dict(_check_stats(_reduced_stats(snapshot, reduced))))
+        return text
+
+    count = len(snapshot.alerts)
+    traced_sums, bare_sums, variable_sums = _prefix_sums(parts.traced), _prefix_sums(parts.bare), _prefix_sums(parts.variables)
+    fixed = (
+        len(_document_text([], [], [], "", [], True))
+        - len("true")
+        + _joined(sum(len(text) for text in parts.annotations), len(parts.annotations))
+        + _joined(sum(len(text) for text in parts.labels), len(parts.labels))
+    )
+
+    def size(alerts_total: int, alerts_count: int, variables_count: int, truncated: bool, reduced: list[str]) -> int:
+        return (
+            fixed
+            + _joined(alerts_total, alerts_count)
+            + len(stats_text(reduced))
+            + _joined(variable_sums[variables_count], variables_count)
+            + len("true" if truncated else "false")
+        )
+
+    def with_traces(keep: int) -> int:
+        """The length of every alert when the first ``keep`` keep their traces."""
+        return traced_sums[keep] + bare_sums[count] - bare_sums[keep]
+
     reduced: list[str] = []
-    keep = len(alerts)
-    while len(text) > max_bytes and any(alert.traces for alert in alerts):
+    variables_count = len(snapshot.variables)
+    truncated = snapshot.variables_truncated
+    current = size(traced_sums[count], count, variables_count, truncated, reduced)
+    if current <= max_bytes:
+        return snapshot, _document_text(parts.traced, parts.annotations, parts.labels, stats_text(reduced), parts.variables, truncated)
+    first_traced = next((index for index, alert in enumerate(snapshot.alerts) if alert.traces), count)
+    keep = count
+    while current > max_bytes and keep > first_traced:
         keep //= 2
-        alerts = [
-            alert if index < keep else SinkAlert(alert.site, alert.rule, alert.labels_at_site, alert.param_labels)
-            for index, alert in enumerate(snapshot.alerts)
-        ]
         if "traces" not in reduced:
             reduced.append("traces")
-        text = encode_snapshot(_replace(snapshot, alerts, variables, snapshot.variables_truncated, reduced))
-    truncated = snapshot.variables_truncated
-    while len(text) > max_bytes and variables:
-        variables = variables[: len(variables) // 2]
+        current = size(with_traces(keep), count, variables_count, truncated, reduced)
+    while current > max_bytes and variables_count:
+        variables_count //= 2
         truncated = True
         if "variables" not in reduced:
             reduced.append("variables")
-        text = encode_snapshot(_replace(snapshot, alerts, variables, truncated, reduced))
-    if len(text) > max_bytes:
-        ranked = sorted(range(len(alerts)), key=lambda index: (-severity_rank(alerts[index].rule.severity), index))
-        keep = len(ranked)
-        while len(text) > max_bytes and keep:
-            keep //= 2
-            chosen = sorted(ranked[:keep])
+        current = size(with_traces(keep), count, variables_count, truncated, reduced)
+    chosen = list(range(count))
+    if current > max_bytes:
+        lengths = [len(parts.traced[index] if index < keep else parts.bare[index]) for index in range(count)]
+        ranked = sorted(range(count), key=lambda index: (-severity_rank(snapshot.alerts[index].rule.severity), index))
+        kept = len(ranked)
+        while current > max_bytes and kept:
+            kept //= 2
             if "alerts" not in reduced:
                 reduced.append("alerts")
-            text = encode_snapshot(_replace(snapshot, [alerts[index] for index in chosen], variables, truncated, reduced))
-        alerts = [alerts[index] for index in sorted(ranked[:keep])]
-    result = _replace(snapshot, alerts, variables, truncated, reduced)
-    return result, encode_snapshot(result)
+            current = size(sum(lengths[index] for index in ranked[:kept]), kept, variables_count, truncated, reduced)
+        chosen = sorted(ranked[:kept])
+    text = _document_text(
+        [parts.traced[index] if index < keep else parts.bare[index] for index in chosen],
+        parts.annotations,
+        parts.labels,
+        stats_text(reduced),
+        parts.variables[:variables_count],
+        truncated,
+    )
+    if len(text) > max_bytes:
+        raise ModelError("the annotations alone exceed the snapshot limit")
+    alerts = [snapshot.alerts[index] if index < keep else _strip_traces(snapshot.alerts[index]) for index in chosen]
+    return _replace(snapshot, alerts, list(snapshot.variables[:variables_count]), truncated, reduced), text
 
 
-def _replace(snapshot: Snapshot, alerts: list[SinkAlert], variables: list[LabeledVar], truncated: bool, reduced: list[str]) -> Snapshot:
+def _reduced_stats(snapshot: Snapshot, reduced: list[str]) -> tuple[tuple[str, StatValue], ...]:
     stats = dict(snapshot.stats)
     if reduced:
         stats["snapshot_reduced"] = ", ".join(reduced)
-    return Snapshot(snapshot.labels, tuple(variables), tuple(alerts), snapshot.annotations, tuple(stats.items()), truncated)
+    return tuple(stats.items())
+
+
+def _replace(snapshot: Snapshot, alerts: list[SinkAlert], variables: list[LabeledVar], truncated: bool, reduced: list[str]) -> Snapshot:
+    return Snapshot(snapshot.labels, tuple(variables), tuple(alerts), snapshot.annotations, _reduced_stats(snapshot, reduced), truncated)
 
 
 def decode_snapshot(data: Any) -> Snapshot:
-    """Read text written by :func:`encode_snapshot`; every problem is a :class:`ParseError`."""
+    """Read text written by :func:`encode_snapshot`; every problem is a :class:`ParseError`.
+
+    A snapshot of a format version newer than this one raises
+    :class:`~.errors.NewerFormatError` (a :class:`ParseError`), so callers can
+    keep it instead of treating it as corrupt.
+    """
     document = load_json(data, max_bytes=MAX_SNAPSHOT_BYTES, what="snapshot")
+    if isinstance(document, dict) and document.get("format") == SNAPSHOT_FORMAT:
+        version = document.get("version")
+        if isinstance(version, int) and not isinstance(version, bool) and version > FORMAT_VERSION:
+            raise NewerFormatError("the stored results were written by a newer version of Dataflow Labels", "$.version")
     obj = expect_object(
         document,
         "$",

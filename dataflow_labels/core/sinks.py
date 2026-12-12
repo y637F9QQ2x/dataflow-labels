@@ -381,6 +381,9 @@ def check_sinks(labels: Mapping[SSAVar, LabelSet], call_sites: Iterable[CallSite
     order = {id(rule): position for position, rule in enumerate(rule_list)}
     named: dict[str, list[SinkRule]] = {}
     alerts: list[SinkAlert] = []
+    # An indirect call resolved to several targets is one call site per target, all with the same
+    # arguments: a rule bound to the address is checked at the first of them only (one alert, not one per target).
+    done: set[tuple[int, int, int]] = set()
     for site in sorted(unique, key=CallSite.sort_key):
         if not site.args:
             continue
@@ -391,7 +394,8 @@ def check_sinks(labels: Mapping[SSAVar, LabelSet], call_sites: Iterable[CallSite
             if applicable is None:
                 candidates = name_candidates(site.callee_name)
                 applicable = named[site.callee_name] = [rule for rule in by_kind.get("call", []) if rule.matches_site(site, candidates)]
-            manual = by_address.get(site.address)
+            manual = [rule for rule in by_address.get(site.address, ()) if (site.func, site.address, id(rule)) not in done]
+            done.update((site.func, site.address, id(rule)) for rule in manual)
             if manual:
                 applicable = sorted(applicable + manual, key=lambda rule: order[id(rule)])
         argument_labels: list[LabelSet] | None = None

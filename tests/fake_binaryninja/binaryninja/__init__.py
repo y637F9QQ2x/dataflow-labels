@@ -3,6 +3,10 @@
 Only what Dataflow Labels uses is modelled, with the real signatures
 (``binaryninja`` 6.x).  Everything records what happened so tests can assert
 on it, and :func:`reset` returns the module to a pristine state.
+
+This stand-in was written for these tests and contains no Binary Ninja code:
+it repeats only the public names, signatures and enum values the plugin needs
+to interoperate with the real API.
 """
 
 from __future__ import annotations
@@ -947,7 +951,7 @@ class BinaryView:
 
     def read(self, addr: int, length: int) -> bytes:
         if addr < 0 or length < 0:
-            raise ValueError("length and address must both be positive")
+            raise ValueError("a negative address or length cannot be read")
         offset = addr - self._start
         if offset < 0 or offset >= len(self._data):
             return b""

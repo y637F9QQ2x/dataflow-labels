@@ -774,8 +774,15 @@ def _unique(items: Iterable[SSAVar]) -> list[SSAVar]:
     return list(dict.fromkeys(items))
 
 
-def _positions_text(fixed: tuple[int, ...], open_from: int | None) -> str:
-    parts = [str(position) for position in fixed]
+def _positions_text(fixed: tuple[int, ...], open_from: int | None, *, limit: int = 8) -> str:
+    """``1, 2, 5..`` for an origin text; more than ``limit`` fixed positions are summarized (``... 56 more``).
+
+    The result is at most about 63 characters, so origin texts built from it
+    stay within :data:`MAX_ORIGIN_TEXT`.
+    """
+    parts = [str(position) for position in fixed[:limit]]
+    if len(fixed) > limit:
+        parts.append(f"{len(fixed) - limit} more")
     if open_from is not None:
         parts.append(f"{open_from}..")
     return ", ".join(parts) if parts else "every argument"
@@ -857,6 +864,8 @@ def seed(
             sites_at.setdefault(site.address, []).append(site)
     def add_flows(sources: Iterable[SSAVar], targets: Iterable[SSAVar]) -> None:
         nonlocal truncated
+        if truncated:
+            return  # the set is full: no later pair can be added
         sources = list(sources)
         for target in _unique(targets):
             for source in sources:
@@ -867,7 +876,7 @@ def seed(
                     continue
                 if len(flows) >= max_flows:
                     truncated = True
-                    continue
+                    return
                 flows.add(flow)
 
     if call_rules or rules.propagators or rules.sanitizers or unknown_writes:
@@ -958,7 +967,8 @@ def seed(
     origin_map = {var: tuple(sorted(origins[var].items())) for var in sorted(origins)}
     return Seeds(
         initial_labels=types.MappingProxyType(initial_labels),
-        flows=tuple(sorted(flows)),
+        # The same order as the dataclass ordering (Flow, then SSAVar fields), without Python-level comparisons.
+        flows=tuple(sorted(flows, key=lambda f: (f.src.func, f.src.name, f.src.version, f.dst.func, f.dst.name, f.dst.version))),
         unknown_manual_labels=tuple(sorted(unknown)),
         unmatched_manual_addresses=tuple(sorted({source.address for source in unmatched})),
         flows_truncated=truncated,

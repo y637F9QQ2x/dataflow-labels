@@ -15,9 +15,10 @@ from .engine import Budget, PropagationEngine, PropagationStats
 from .errors import ModelError
 from .models import Label, LabelSet, Program, SSAVar, check_int
 from .rules import ManualSink, ManualSource, RuleSet, Seeds, seed
-from .sinks import MAX_TRACE_STEPS, MAX_TRACE_TEXT, SinkAlert, SinkRule, Trace, TraceStep, check_sinks
+from .sinks import MAX_TRACE_STEPS, MAX_TRACE_TEXT, SinkAlert, SinkRule, Trace, TraceStep, check_sinks, severity_rank
 from .snapshot import (
     MAX_COMMENT_LENGTH,
+    MAX_SNAPSHOT_ALERTS,
     MAX_SNAPSHOT_ANNOTATIONS,
     MAX_STAT_TEXT,
     Annotation,
@@ -33,6 +34,7 @@ __all__ = [
     "PlannedAnnotation",
     "analyze",
     "build_snapshot",
+    "cap_alerts",
     "comment_for_alerts",
     "label_highlight",
     "labeled_variables",
@@ -179,6 +181,23 @@ def analyze(
             traced.append(SinkAlert(alert.site, alert.rule, alert.labels_at_site, alert.param_labels, tuple(found)))
         alerts = traced
     return Analysis(program, rules, seeds, types.MappingProxyType(labels), tuple(alerts), engine.stats)
+
+
+def cap_alerts(alerts: Iterable[SinkAlert], limit: int | None = None) -> tuple[tuple[SinkAlert, ...], int]:
+    """At most ``limit`` alerts (default :data:`~.snapshot.MAX_SNAPSHOT_ALERTS`), and how many were dropped.
+
+    The most severe alerts are kept (earlier ones first among equals, as
+    :func:`~.snapshot.fit_snapshot` ranks them), in their original order.
+    """
+    limit = check_int(MAX_SNAPSHOT_ALERTS if limit is None else limit, "limit", maximum=10**9)
+    items = list(alerts)
+    for item in items:
+        if not isinstance(item, SinkAlert):
+            raise ModelError(f"alerts must contain SinkAlert objects, not {type(item).__name__}")
+    if len(items) <= limit:
+        return tuple(items), 0
+    ranked = sorted(range(len(items)), key=lambda index: (-severity_rank(items[index].rule.severity), index))
+    return tuple(items[index] for index in sorted(ranked[:limit])), len(items) - limit
 
 
 def labeled_variables(analysis: Analysis, *, limit: int) -> tuple[tuple[LabeledVar, ...], bool]:

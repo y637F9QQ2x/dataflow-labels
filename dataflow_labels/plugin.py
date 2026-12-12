@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import dataclasses
 import datetime
 import functools
 import hashlib
 import json
+import os
+import stat as _stat
 import threading
 import traceback
 from dataclasses import dataclass
@@ -14,9 +17,9 @@ from typing import Any, Callable
 import binaryninja as bn
 
 from . import bn_adapter as adapter
-from .core.analysis import analyze, build_snapshot, labeled_variables, plan_annotations
+from .core.analysis import analyze, build_snapshot, cap_alerts, labeled_variables, plan_annotations
 from .core.engine import UNKNOWN_CALL_POLICIES, Budget
-from .core.errors import DataflowError
+from .core.errors import DataflowError, NewerFormatError
 from .core.reporter import escape_markdown, render_location, to_json, to_markdown
 from .core.rules import (
     MAX_RULES_BYTES,
@@ -30,7 +33,8 @@ from .core.rules import (
     parse_rules,
 )
 from .core.sinks import SEVERITIES
-from .core.snapshot import MAX_SNAPSHOT_VARIABLES, Snapshot
+from .core.snapshot import FORMAT_VERSION as SNAPSHOT_VERSION
+from .core.snapshot import MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_VARIABLES, SNAPSHOT_FORMAT, Snapshot
 
 __all__ = ["register", "render_report", "run_propagation"]
 
@@ -326,8 +330,27 @@ def _text_path(path: Any) -> str:
 
 
 def _read_file(path: str, limit: int) -> bytes:
+    """At most ``limit`` bytes of the regular file ``path``.
+
+    The path comes from a setting or from a database someone else may have
+    made: a FIFO or a terminal would block the UI thread, so the file is opened
+    without blocking and must be a regular file (checked on the open handle).
+    """
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        with open(path, "rb") as handle:
+        descriptor = os.open(path, flags)
+    except OSError as exc:
+        raise DataflowError(f"cannot read {path}: {exc.strerror or exc}") from None
+    try:
+        regular = _stat.S_ISREG(os.fstat(descriptor).st_mode)
+    except OSError as exc:
+        os.close(descriptor)
+        raise DataflowError(f"cannot read {path}: {exc.strerror or exc}") from None
+    if not regular:
+        os.close(descriptor)
+        raise DataflowError(f"{path} is not a regular file")
+    try:
+        with os.fdopen(descriptor, "rb") as handle:
             data = handle.read(limit + 1)
     except OSError as exc:
         raise DataflowError(f"cannot read {path}: {exc.strerror or exc}") from None
@@ -573,9 +596,21 @@ def build_request(view: Any, roots: tuple[int, ...] = ()) -> RunRequest:
     )
 
 
+NEWER_RESULTS = (
+    "The stored results were written by a newer Dataflow Labels; update the plugin, or use Clear Results to discard them."
+)
+
+
 def _previous_snapshot(view: Any) -> Snapshot | None:
+    """The stored results (None when there are none or they are unreadable).
+
+    Results written by a newer version stop the run (:class:`DataflowError`):
+    replacing them would leave their annotations behind untracked.
+    """
     try:
         return adapter.load_snapshot(view)
+    except NewerFormatError:
+        raise DataflowError(NEWER_RESULTS) from None
     except DataflowError as exc:
         adapter.log_warn(f"the previous results are unreadable ({exc}); their annotations stay in place")
         return None
@@ -588,7 +623,12 @@ def run_propagation(
     progress: Callable[[str], None] | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> Snapshot | None:
-    """Extract, propagate, annotate and store the results; None when cancelled."""
+    """Extract, propagate, annotate and store the results; None when cancelled.
+
+    The results are checked before the view is touched, and the previous
+    run's annotations are removed, the new ones made and the results stored
+    in one undo step: when storing fails, every edit is reverted.
+    """
     report_progress = progress or (lambda text: None)
     is_cancelled = cancelled or (lambda: False)
     program, extract_stats = adapter.extract_program(
@@ -613,25 +653,36 @@ def run_propagation(
         adapter.log_info("propagation cancelled")
         return None
     report_progress(f"{TITLE}: annotating")
+    # The stored results hold at most MAX_SNAPSHOT_ALERTS alerts: keep the most severe (and annotate only those).
+    alerts, alerts_dropped = cap_alerts(analysis.alerts)
+    if alerts_dropped:
+        analysis = dataclasses.replace(analysis, alerts=alerts)
     variables, variables_truncated = labeled_variables(analysis, limit=MAX_SNAPSHOT_VARIABLES)
     planned, planned_truncated = plan_annotations(
         analysis, variables, comments=request.comments, highlights=request.highlights, tags=request.tags
     )
-    previous = _previous_snapshot(view)
-    if previous is not None:
-        adapter.clear_annotations(view, previous.annotations)
-    annotations = adapter.apply_annotations(view, planned)
     extra: dict[str, Any] = dict(extract_stats.as_dict())
-    extra["rules"] = request.origin[:1024]
+    extra["rules"] = adapter._clean(request.origin, limit=1024)
     extra["manual_sources"] = len(request.manual)
     extra["manual_sinks"] = len(request.manual_sinks)
     extra["annotations_truncated"] = planned_truncated
+    extra["alerts_truncated"] = alerts_dropped
     extra["config_fingerprint"] = request.fingerprint
     for key, value in request.settings:
         extra[f"setting_{key}"] = value
     if request.scope:
         extra["scope"] = request.scope[:1024]
-    snapshot = adapter.store_snapshot(view, build_snapshot(analysis, variables, variables_truncated, annotations, extra))
+    # Results that cannot be stored must fail here, before the view is touched.
+    build_snapshot(analysis, variables, variables_truncated, (), extra)
+    previous = _previous_snapshot(view)
+    stored: list[Snapshot] = []
+
+    def store(annotations: tuple[Any, ...], truncated: bool) -> None:
+        extra["annotations_truncated"] = planned_truncated or truncated
+        stored.append(adapter.store_snapshot(view, build_snapshot(analysis, variables, variables_truncated, annotations, extra)))
+
+    adapter.replace_annotations(view, previous.annotations if previous is not None else (), planned, then=store)
+    snapshot = stored[0]
     for warning in _warnings(snapshot):
         adapter.log_warn(warning)
     adapter.log_info(
@@ -684,8 +735,19 @@ def _warnings(snapshot: Snapshot, fingerprint: str | None = None) -> list[str]:
             f"{_plural(skipped, 'function')} did not fit the variable budget; calls to {'it' if skipped == 1 else 'them'} "
             f"were treated as calls to unanalyzed code (Maximum Variables, {SETTING_MAX_VARIABLES})"
         )
+    degraded = int(stat("extract_reach_degraded", 0))
+    if degraded:
+        warnings.append(
+            f"{_plural(degraded, 'function')} had too many control flow paths to order {'its' if degraded == 1 else 'their'} "
+            "memory accesses exactly; the rest of the memory of each was treated flow-insensitively (more labels, never fewer)"
+        )
     if stat("flows_truncated", False):
         warnings.append("too many propagator flows; some were dropped")
+    dropped = int(stat("alerts_truncated", 0))
+    if dropped:
+        warnings.append(
+            f"too many alerts to store; the {dropped} least severe {'alert was' if dropped == 1 else 'alerts were'} dropped"
+        )
     if snapshot.variables_truncated:
         warnings.append("too many labeled variables to store; the stored list is incomplete")
     if stat("annotations_truncated", False):
@@ -793,11 +855,73 @@ class _RunTask(bn.BackgroundTaskThread):
             )
             if self.snapshot is not None:
                 _show_results(self.view, self.snapshot)
+        except DataflowError as exc:  # a reason the run stopped, written for the user
+            adapter.log_error(f"propagation stopped: {exc}")
+            adapter.log_debug(traceback.format_exc())
+            _message(str(exc), error=True)
         except Exception:
             adapter.log_error("propagation failed:\n" + traceback.format_exc())
             _message("Propagation failed; see the log for details.", error=True)
         finally:
             _release(self.view)
+
+
+def _on_main_thread_and_wait(func: Callable[[], Any]) -> Any:
+    """Run ``func`` on the UI thread and return its result (directly without a UI; None when it could not run)."""
+    result: list[Any] = []
+    runner = getattr(bn, "execute_on_main_thread_and_wait", None)
+    if _ui_enabled() and callable(runner):
+        runner(lambda: result.append(func()))
+    else:
+        result.append(func())
+    return result[0] if result else None
+
+
+def _confirm_from_task(text: str, *, default: bool = False) -> bool:
+    """:func:`_confirm` from a background task: the question is asked on the UI thread."""
+    answer = _on_main_thread_and_wait(lambda: _confirm(text, default=default))
+    return default if answer is None else bool(answer)
+
+
+def _save_path_from_task(prompt: str, ext: str, default_name: str) -> str:
+    """Ask for a file to write, from a background task (the dialog runs on the UI thread); "" when cancelled."""
+    return _text_path(_on_main_thread_and_wait(lambda: bn.get_save_filename_input(prompt, ext, default_name)))
+
+
+class _CommandTask(bn.BackgroundTaskThread):
+    """Runs the slow part of a command off the UI thread: decoding the stored results, inspecting, writing files.
+
+    Like :class:`_RunTask` it holds the view (see :func:`_acquire`) and reports
+    every failure with a message instead of raising.
+    """
+
+    def __init__(self, view: Any, title: str, work: Callable[[_CommandTask], None]) -> None:
+        bn.BackgroundTaskThread.__init__(self, f"{TITLE}: {title}", True)
+        self.view = view
+        self.work = work
+
+    def run(self) -> None:
+        try:
+            self.work(self)
+        except DataflowError as exc:
+            _message(str(exc), error=True)
+        except Exception:
+            adapter.log_error(f"{getattr(self.work, '__name__', 'command')} failed:\n{traceback.format_exc()}")
+            _message("The command failed; see the log for details.", error=True)
+        finally:
+            _release(self.view)
+
+
+def _start_command(view: Any, title: str, work: Callable[[_CommandTask], None]) -> None:
+    """Run ``work(task)`` in a :class:`_CommandTask`; refused while another command or run holds the view."""
+    if not _acquire(view):
+        _message("Dataflow Labels is already working on this view.")
+        return
+    try:
+        _CommandTask(view, title, work).start()
+    except BaseException:
+        _release(view)
+        raise
 
 
 # ------------------------------------------------------------------ commands
@@ -806,6 +930,9 @@ class _RunTask(bn.BackgroundTaskThread):
 def _load_snapshot_or_explain(view: Any) -> Snapshot | None:
     try:
         snapshot = adapter.load_snapshot(view)
+    except NewerFormatError:
+        _message(NEWER_RESULTS, error=True)
+        return None
     except DataflowError as exc:
         _message(f"The stored results are unreadable ({exc}). Use 'Clear Results' to remove them.", error=True)
         return None
@@ -843,12 +970,26 @@ def _cmd_run(view: Any) -> None:
 
 
 def _replaces_full_run(view: Any) -> bool:
-    """The stored results come from a run over the whole binary (not limited to some functions)."""
+    """The stored results come from a run over the whole binary (not limited to some functions).
+
+    This runs on the UI thread, so the stored text is checked without decoding
+    it: it must look like what a run stores (the framing every encoded
+    snapshot has), and a limited run's statistics hold the key ``scope``.
+    Inside JSON strings a quote is always escaped, so ``"scope":`` occurs only
+    as that key.
+    """
     try:
-        snapshot = adapter.load_snapshot(view)
+        raw = adapter._query(view, adapter.SNAPSHOT_KEY)
     except DataflowError:
         return False
-    return snapshot is not None and not snapshot.stat("scope", "")
+    return (
+        isinstance(raw, str)
+        and len(raw) <= MAX_SNAPSHOT_BYTES
+        and raw.startswith('{"alerts":[')
+        and raw.endswith(f',"version":{SNAPSHOT_VERSION}}}')
+        and f'"format":"{SNAPSHOT_FORMAT}"' in raw
+        and '"scope":' not in raw
+    )
 
 
 def _cmd_run_function(view: Any, func: Any) -> None:
@@ -867,9 +1008,12 @@ def _cmd_run_function(view: Any, func: Any) -> None:
 
 
 def _cmd_show_report(view: Any) -> None:
-    snapshot = _load_snapshot_or_explain(view)
-    if snapshot is not None:
-        _show_results(view, snapshot)
+    def show_report(task: _CommandTask) -> None:
+        snapshot = _load_snapshot_or_explain(view)
+        if snapshot is not None and not task.cancelled:
+            _show_results(view, snapshot)
+
+    _start_command(view, "reading the results", show_report)
 
 
 def _inspect(view: Any, address: int, extra: tuple[ManualSource, ...] = ()) -> list[adapter.AddressInfo]:
@@ -883,9 +1027,15 @@ def _inspect(view: Any, address: int, extra: tuple[ManualSource, ...] = ()) -> l
 
 
 def _cmd_labels_here(view: Any, address: int) -> None:
-    snapshot = _load_snapshot_or_explain(view)
-    if snapshot is None:
-        return
+    def labels_here(task: _CommandTask) -> None:
+        snapshot = _load_snapshot_or_explain(view)
+        if snapshot is not None and not task.cancelled:
+            _show_labels_here(view, address, snapshot)
+
+    _start_command(view, f"inspecting {address:#x}", labels_here)
+
+
+def _show_labels_here(view: Any, address: int, snapshot: Snapshot) -> None:
     defined = [(item.var, item.labels) for item in snapshot.variables_at(address)]
     seen = {var for var, _ in defined}
     used: list[tuple[Any, Any]] = []
@@ -995,6 +1145,9 @@ def _cmd_mark_sink(view: Any, address: int) -> None:
         _message(f"There is no call at {address:#x}; a manual sink marks the arguments of a call.")
         return
     count = call.call_arguments or 0
+    if count == 0:
+        _message(f"The call at {address:#x} has no arguments, so no labeled data can reach it; a manual sink needs an argument.")
+        return
     callee = call.callee_name or "this call"
     options = [f"Every argument of {callee}"] + [f"Argument {position}" for position in range(count)]
     choice = _choose(f"Which argument of {callee} must not receive labeled data?", options)
@@ -1105,57 +1258,69 @@ def _cmd_clear_sinks(view: Any) -> None:
 
 
 def _cmd_clear_results(view: Any) -> None:
-    if not _acquire(view):
-        _message("Dataflow Labels is already working on this view.")
-        return
-    unreadable = False
-    try:
+    def clear_results(task: _CommandTask) -> None:
+        unreadable = newer = False
         try:
             snapshot = adapter.load_snapshot(view)
+        except NewerFormatError:
+            if not _confirm_from_task(
+                "The stored results were written by a newer Dataflow Labels. Remove them anyway? Their comments, "
+                "highlights and tags cannot be restored by this version and stay in place."
+            ):
+                return
+            snapshot, newer = None, True
         except DataflowError as exc:
             adapter.log_warn(f"the stored results are unreadable ({exc}); removing them without restoring annotations")
             snapshot, unreadable = None, True
-        if snapshot is None and not unreadable:
+        if snapshot is None and not unreadable and not newer:
             _message("There are no stored results.")
             return
         restored = adapter.clear_annotations(view, snapshot.annotations) if snapshot is not None else 0
         adapter.remove_metadata(view, adapter.SNAPSHOT_KEY)
-    finally:
-        _release(view)
-    if unreadable:
-        _message("Removed the unreadable results; their comments, highlights and tags could not be restored.")
-    else:
-        _message(f"Removed the results and {_plural(restored, 'annotation')}.")
+        if newer:
+            _message("Removed the results of the newer version; their comments, highlights and tags stay in place.")
+        elif unreadable:
+            _message("Removed the unreadable results; their comments, highlights and tags could not be restored.")
+        else:
+            _message(f"Removed the results and {_plural(restored, 'annotation')}.")
+
+    _start_command(view, "clearing the results", clear_results)
 
 
 def _cmd_export_json(view: Any) -> None:
-    snapshot = _load_snapshot_or_explain(view)
-    if snapshot is None:
-        return
-    path = _text_path(bn.get_save_filename_input("Export alerts as JSON", "json", "dataflow-labels-alerts.json"))
-    if not path:
-        return
-    names = adapter.function_names(view, {alert.site.func for alert in snapshot.alerts})
-    text = to_json(
-        snapshot.alerts,
-        binary=adapter.binary_context(view),
-        rules=str(snapshot.stat("rules", "")),
-        names=names,
-        settings=recorded_settings(snapshot),
-    )
-    _write_text(path, text)
-    _message(f"Wrote {_plural(len(snapshot.alerts), 'alert')} to {path}.")
+    def export_json(task: _CommandTask) -> None:
+        snapshot = _load_snapshot_or_explain(view)
+        if snapshot is None:
+            return
+        path = _save_path_from_task("Export alerts as JSON", "json", "dataflow-labels-alerts.json")
+        if not path or task.cancelled:
+            return
+        names = adapter.function_names(view, {alert.site.func for alert in snapshot.alerts})
+        text = to_json(
+            snapshot.alerts,
+            binary=adapter.binary_context(view),
+            rules=str(snapshot.stat("rules", "")),
+            names=names,
+            settings=recorded_settings(snapshot),
+        )
+        _write_text(path, text)
+        _message(f"Wrote {_plural(len(snapshot.alerts), 'alert')} to {path}.")
+
+    _start_command(view, "exporting the alerts", export_json)
 
 
 def _cmd_export_markdown(view: Any) -> None:
-    snapshot = _load_snapshot_or_explain(view)
-    if snapshot is None:
-        return
-    path = _text_path(bn.get_save_filename_input("Export report as Markdown", "md", "dataflow-labels-report.md"))
-    if not path:
-        return
-    _write_text(path, render_report(view, snapshot))
-    _message(f"Wrote the report to {path}.")
+    def export_markdown(task: _CommandTask) -> None:
+        snapshot = _load_snapshot_or_explain(view)
+        if snapshot is None:
+            return
+        path = _save_path_from_task("Export report as Markdown", "md", "dataflow-labels-report.md")
+        if not path or task.cancelled:
+            return
+        _write_text(path, render_report(view, snapshot))
+        _message(f"Wrote the report to {path}.")
+
+    _start_command(view, "exporting the report", export_markdown)
 
 
 def _store_rules_file(view: Any, path: str) -> RuleSet:
@@ -1239,16 +1404,22 @@ def _valid_function(view: Any, func: Any) -> bool:
     return _valid_view(view) and func is not None and adapter._start(func) is not None
 
 
+def _stored_mentions(view: Any, key: str, address: int) -> bool:
+    """The stored manual sources or sinks under ``key`` mention ``address`` (checked on the raw text, not parsed).
+
+    Menus call this every time they are built, so it must stay cheap.  A rare
+    false positive only shows the menu item; the command itself checks again.
+    """
+    raw = adapter._query(view, key)
+    return isinstance(raw, str) and f'"{address:#x}"' in raw
+
+
 def _valid_source_here(view: Any, address: Any) -> bool:
-    if not _valid_address(view, address):
-        return False
-    return any(source.address == address for source in adapter.load_manual_sources(view))
+    return _valid_address(view, address) and _stored_mentions(view, adapter.MANUAL_KEY, address)
 
 
 def _valid_sink_here(view: Any, address: Any) -> bool:
-    if not _valid_address(view, address):
-        return False
-    return any(sink.address == address for sink in adapter.load_manual_sinks(view))
+    return _valid_address(view, address) and _stored_mentions(view, adapter.MANUAL_SINKS_KEY, address)
 
 
 def _valid_reload(view: Any, *_: Any) -> bool:

@@ -7,9 +7,11 @@ import random
 
 import pytest
 
+from dataflow_labels.core.analysis import analyze
 from dataflow_labels.core.errors import ModelError, ParseError
 from dataflow_labels.core.models import CallSite, Flow, FunctionInfo, Kind, Label, Program, SSADef, SSAVar
 from dataflow_labels.core.rules import (
+    MAX_ORIGIN_TEXT,
     ManualSink,
     ManualSource,
     PropagatorRule,
@@ -23,6 +25,7 @@ from dataflow_labels.core.rules import (
     parse_manual_sources,
     parse_rules,
     seed,
+    _positions_text,
 )
 from dataflow_labels.core.sinks import SinkRule
 
@@ -256,7 +259,7 @@ def test_manual_sink_errors(document):
 def test_manual_sinks_fuzz():
     rng = random.Random(7)
     base = dump_manual_sinks([ManualSink(0x401000 + i, (i % 3,), "high") for i in range(4)]).encode()
-    for _ in range(1500):
+    for _ in range(2500):
         data = bytearray(base)
         for _ in range(rng.randint(1, 3)):
             position = rng.randrange(len(data))
@@ -381,3 +384,105 @@ def test_mentions():
     rules = rules_with(sources=(SourceRule("recv", "network"),), sinks=(SinkRule("system"), SinkRule("*", kind="indirect-call")))
     assert rules.mentions("__imp_recv") and rules.mentions("system@plt")
     assert not rules.mentions("printf") and not rules.mentions("")
+
+
+# ---------------------------------------------------------------- origin texts
+
+
+def test_a_source_rule_with_many_positions_has_a_short_origin():
+    """64 positions (the most a rule may list) and an open range on an 80-character callee still fit an origin text."""
+    callee = "c" * 80
+    document = {
+        "version": 1,
+        "labels": [{"name": "network"}],
+        "sources": [{"function": callee, "label": "network", "target": "args", "indices": list(range(63)) + ["1000.."]}],
+    }
+    rules = parse_rules(json.dumps(document))
+    assert len(rules.sources[0].indices) == 63 and rules.sources[0].indices_from == 1000
+    args = [[v(f"a{i}")] for i in range(70)]
+    writes = [[m(f"<w{i} after 0x10>")] for i in range(70)]
+    defs = [SSADef(m(f"<w{i} after 0x10>"), Kind.ASSIGN, address=0x10) for i in range(70)]
+    program = Program(defs, [FunctionInfo(F, "main")], [CallSite(F, 0x10, 0x9000, callee, args, writes=writes)])
+    seeds = seed(program, rules)
+    origin = dict(seeds.origins[m("<w0 after 0x10>")])["network"]
+    assert len(origin.text) <= MAX_ORIGIN_TEXT and origin.text.endswith("(source rule)")
+    assert origin.text == f"{callee} argument 0, 1, 2, 3, 4, 5, 6, 7, 55 more, 1000.. (source rule)"
+    analysis = analyze(program, rules)
+    assert analysis.labels[m("<w0 after 0x10>")].names() == ("network",)
+    assert analysis.labels[m("<w62 after 0x10>")].names() == ("network",) and m("<w63 after 0x10>") not in seeds.initial_labels
+    assert _positions_text((), None) == "every argument" and _positions_text((1, 2), 3) == "1, 2, 3.."
+    assert _positions_text(tuple(range(9)), None) == "0, 1, 2, 3, 4, 5, 6, 7, 1 more"
+
+
+# ---------------------------------------------------------------- flow limits
+
+
+def _old_add_flows(flows: set, max_flows: int, truncated: bool, sources, targets) -> bool:
+    """add_flows of 1.0.0 (kept going after the cap): the oracle for the early return."""
+    sources = list(sources)
+    for target in dict.fromkeys(targets):
+        for source in sources:
+            if source == target:
+                continue
+            flow = Flow(source, target)
+            if flow in flows:
+                continue
+            if len(flows) >= max_flows:
+                truncated = True
+                continue
+            flows.add(flow)
+    return truncated
+
+
+def _wide_program(width: int, sites: int = 3) -> Program:
+    """Calls to ``cp`` whose argument 1 has ``width`` variables and whose argument 0 writes ``width`` objects."""
+    defs, call_sites = [], []
+    for site in range(sites):
+        written = [m(f"<d{site}.{i} after {site:#x}>") for i in range(width)]
+        defs.extend(SSADef(var, Kind.ASSIGN, address=0x100 + site) for var in written)
+        call_sites.append(CallSite(F, 0x100 + site, 0x9000, "cp", [[], [v(f"s{site}.{i}") for i in range(width)]], writes=[written, []]))
+    return Program(defs, [FunctionInfo(F, "main")], call_sites)
+
+
+def test_flows_stop_at_the_cap_with_the_same_result(monkeypatch):
+    from dataflow_labels.core import rules as rules_module
+
+    width = 100
+    program = _wide_program(width)
+    rules = rules_with(propagators=(PropagatorRule("cp", [1], [0]),))
+    expected_flows: set = set()
+    expected_truncated = False
+    for site in program.call_sites:
+        sources = [var for group in site.args[1:] for var in group]
+        expected_truncated = _old_add_flows(expected_flows, 10, expected_truncated, sources, site.written(0))
+    built = []
+
+    class CountingFlow(Flow):
+        def __init__(self, *args, **kwargs):
+            built.append(1)
+            super().__init__(*args, **kwargs)
+
+    monkeypatch.setattr(rules_module, "Flow", CountingFlow)
+    seeds = seed(program, rules, max_flows=10)
+    pairs = {(flow.src, flow.dst) for flow in seeds.flows}
+    assert pairs == {(flow.src, flow.dst) for flow in expected_flows} and len(seeds.flows) == 10
+    assert seeds.flows_truncated is expected_truncated is True
+    assert len(built) == 11  # ten flows and the first one over the cap; 30000 pairs before
+    monkeypatch.undo()
+    assert seed(_wide_program(3, 1), rules, max_flows=9).flows_truncated is False
+
+
+def test_flows_are_sorted_like_the_dataclass_order():
+    rng = random.Random(9)
+    for _ in range(50):
+        names = ["a", "b", "<x>", "ä", "a~2"]
+        flows = {
+            Flow(SSAVar(F, rng.choice(names), rng.randrange(3)), SSAVar(F, rng.choice(names), rng.randrange(3)))
+            for _ in range(rng.randint(1, 30))
+        }
+        flows = {flow for flow in flows if flow.src != flow.dst}
+        defs = [SSADef(flow.dst, Kind.ASSIGN) for flow in flows]
+        sites = [CallSite(F, 0x10 + i, 0x9000, "cp", [[], [flow.src]], writes=[[flow.dst], []]) for i, flow in enumerate(sorted(flows))]
+        program = Program({d.var: d for d in defs}.values(), [FunctionInfo(F, "main")], sites)
+        seeds = seed(program, rules_with(propagators=(PropagatorRule("cp", [1], [0]),)))
+        assert list(seeds.flows) == sorted(seeds.flows) and set(seeds.flows) == flows
