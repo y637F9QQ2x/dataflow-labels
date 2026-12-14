@@ -6,6 +6,7 @@ out the :class:`PlannedAnnotation` list; every decision is made here.
 
 from __future__ import annotations
 
+import dataclasses
 import types
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -167,10 +168,14 @@ def analyze(
     )
     labels = engine.propagate()
     alerts = check_sinks(labels, program.call_sites, sinks)
-    if traces and engine.stats.reason != "cancelled":
+    stats = engine.stats
+    if traces and stats.reason != "cancelled":
         traced = []
         for number, alert in enumerate(alerts):
-            if number >= MAX_TRACED_ALERTS:
+            if stats.reason != "cancelled" and number < MAX_TRACED_ALERTS and cancel is not None and cancel():
+                # A Cancel while tracing: the result is marked cancelled (and incomplete), never passed off as whole.
+                stats = dataclasses.replace(stats, complete=False, reason="cancelled")
+            if number >= MAX_TRACED_ALERTS or stats.reason == "cancelled":
                 traced.append(alert)
                 continue
             found = []
@@ -180,7 +185,7 @@ def analyze(
                     found.append(trace)
             traced.append(SinkAlert(alert.site, alert.rule, alert.labels_at_site, alert.param_labels, tuple(found)))
         alerts = traced
-    return Analysis(program, rules, seeds, types.MappingProxyType(labels), tuple(alerts), engine.stats)
+    return Analysis(program, rules, seeds, types.MappingProxyType(labels), tuple(alerts), stats)
 
 
 def cap_alerts(alerts: Iterable[SinkAlert], limit: int | None = None) -> tuple[tuple[SinkAlert, ...], int]:

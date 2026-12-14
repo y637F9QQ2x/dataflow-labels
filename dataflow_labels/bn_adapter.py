@@ -214,6 +214,8 @@ _COMMENT_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udff
 _MAX_CLEAN_NAME = 200
 _MAX_THUNK_HOPS = 4
 _MAX_THUNK_INSTRUCTIONS = 4
+_MAX_UNPROVEN_THUNK_BYTES = 64
+"""A function Binary Ninja calls no thunk only for lack of LLIL is checked by its IL shape when it spans fewer bytes."""
 _MAX_PAIRS_PER_OBJECT = 250_000
 _HASH_LIMIT = 256 << 20
 _HASH_CHUNK = 1 << 20
@@ -505,6 +507,44 @@ def _int_attr(node: Any, name: str, maximum: int = MAX_VERSION) -> int | None:
     return int(value)
 
 
+def _signed_attr(node: Any, name: str) -> int | None:
+    """An IL integer operand as either encoding: Binary Ninja returns MLIL constants and offsets sign-converted.
+
+    ``MediumLevelILInstruction._get_int`` turns every 64-bit operand into a signed int, so an address at or
+    above 2**63 (a high-half kernel image) and a negative offset both arrive as negative numbers.
+    """
+    try:
+        value = getattr(node, name)
+    except Exception:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not -(1 << 63) <= value <= MAX_ADDRESS:
+        return None
+    return int(value)
+
+
+def _addr_attr(node: Any, name: str) -> int | None:
+    """An IL constant used as an address: a sign-converted value is mapped back to its unsigned 64-bit form."""
+    value = _signed_attr(node, name)
+    return None if value is None else value & MAX_ADDRESS
+
+
+def _call_src_memory(instr: Any) -> int | None:
+    """The memory version a call reads: ``src_memory``, or ``params_src_memory`` on the untyped SSA calls.
+
+    Binary Ninja keeps the memory version of ``MLIL_CALL_UNTYPED_SSA`` and ``MLIL_SYSCALL_UNTYPED_SSA`` on the
+    ``MLIL_CALL_PARAM_SSA`` parameter wrapper and exposes it as ``params_src_memory``.
+    """
+    for name in ("src_memory", "params_src_memory"):
+        value = _int_attr(instr, name)
+        if value is not None:
+            return value
+    try:
+        params = instr.params
+    except Exception:
+        return None
+    return _int_attr(params, "src_memory") if _is_expr(params) and _op(params) in _PARAM_LIST_OPS else None
+
+
 def _list_attr(node: Any, name: str, limit: int) -> list[Any]:
     try:
         value = getattr(node, name)
@@ -658,7 +698,7 @@ def _signed(value: int) -> int:
 
 def _const_value(node: Any) -> int | None:
     if _is_expr(node) and _op(node) == "MLIL_CONST":
-        return _int_attr(node, "constant", MAX_ADDRESS)
+        return _signed_attr(node, "constant")
     return None
 
 
@@ -801,6 +841,25 @@ class _Context:
             name = self.names[address] = symbol_name_at(self.view, address)
         return name
 
+    def code_address(self, value: int | None) -> int | None:
+        """A constant call or jump target as an address; None when it is not one.
+
+        Binary Ninja returns a target at or above 2**63 sign-converted (negative). It is mapped back to its
+        unsigned form only when the view has code, a segment or a symbol there, so a junk constant such as
+        ``call(-1)`` stays unresolved.
+        """
+        if value is None or value >= 0:
+            return value
+        address = value & MAX_ADDRESS
+        if _function_at(self.view, address) is not None:
+            return address
+        try:
+            if self.view.get_segment_at(address) is not None:
+                return address
+        except Exception:
+            pass
+        return address if self.name_at(address) else None
+
     def resolve(self, address: int) -> tuple[int | None, str]:
         """The callee and name a call to ``address`` really reaches (through thunks)."""
         thunk = self.thunks.get(address)
@@ -897,6 +956,7 @@ class _FunctionExtractor:
         self.vars: dict[tuple[str, int], SSAVar] = {}
         self.var_names: dict[Any, str] = {}
         self.taken: set[str] = set()
+        self.next_suffix: dict[str, int] = {}
         self.atoms: dict[SSAVar, set[tuple[str, Any]]] = {}
         self.bases: dict[Any, frozenset[tuple[str, Any]]] = {}
         self.writes: dict[tuple[str, Any], list[_Write]] = {}
@@ -920,6 +980,7 @@ class _FunctionExtractor:
         self.scalar_outputs: set[SSAVar] = set()
         self.memory_stores: list[SSAVar] = []
         self.synthetic: set[str] = set()
+        self.next_synthetic: dict[str, int] = {}
         self.reach = Reachability()
         self.index = 0
         self.instr_address: int | None = None
@@ -984,10 +1045,11 @@ class _FunctionExtractor:
         if name is None:
             base = variable_name(variable)
             name = base
-            counter = 2
+            counter = self.next_suffix.get(base, 2)
             while name in self.taken:
                 name = f"{base}~{counter}"
                 counter += 1
+            self.next_suffix[base] = counter  # every lower suffix is taken: the next probe starts here
             if name != base:
                 self.stats.renamed_variables += 1
             self.taken.add(name)
@@ -1010,10 +1072,11 @@ class _FunctionExtractor:
     def _synthetic(self, text: str) -> SSAVar:
         name = _clean(text, limit=MAX_NAME_LENGTH)
         unique = name
-        counter = 2
+        counter = self.next_synthetic.get(name, 2)
         while unique in self.synthetic:
             unique = f"{name[:-1]} ({counter})>"
             counter += 1
+        self.next_synthetic[name] = counter  # every lower counter is taken: the next probe starts here
         self.synthetic.add(unique)
         return SSAVar(self.address, unique, 0)
 
@@ -1045,7 +1108,7 @@ class _FunctionExtractor:
             source = getattr(expr, "src", None)
             return {("local", self._name(source))} if source is not None else set()
         if op in _POINTER_CONST_OPS:
-            value = _int_attr(expr, "constant", MAX_ADDRESS)
+            value = _addr_attr(expr, "constant")
             if value is not None:
                 key = self.ctx.global_key(value)
                 if key is not None:
@@ -1065,7 +1128,7 @@ class _FunctionExtractor:
         if depth > 16 or not _is_expr(expr):
             return None
         op = _op(expr)
-        offset = _int_attr(expr, "offset", MAX_ADDRESS)
+        offset = _signed_attr(expr, "offset")
         if op in _VAR_OPS:
             var = self._var(getattr(expr, "src", None))
             return None if var is None else (op, var, offset)
@@ -1073,7 +1136,7 @@ class _FunctionExtractor:
             source = getattr(expr, "src", None)
             return None if source is None else (op, self._name(source), offset)
         if op in _POINTER_CONST_OPS:
-            value = _int_attr(expr, "constant", MAX_ADDRESS)
+            value = _addr_attr(expr, "constant")
             return None if value is None else (op, value)
         if op in _ARITHMETIC_OPS:
             left = self._expr_key(getattr(expr, "left", None), depth + 1)
@@ -1132,11 +1195,11 @@ class _FunctionExtractor:
         """The ``deref`` objects a pointer loaded by ``load`` points into; None when the slot is unknown."""
         address = getattr(load, "src", None)
         base, offset = self._split(address)
-        extra = _int_attr(load, "offset", MAX_ADDRESS) if _op(load) == "MLIL_LOAD_STRUCT_SSA" else 0
+        extra = _signed_attr(load, "offset") if _op(load) == "MLIL_LOAD_STRUCT_SSA" else 0
         if offset is not None:
             offset += _signed(extra or 0)
         if _op(base) in _POINTER_CONST_OPS:
-            value = _int_attr(base, "constant", MAX_ADDRESS)
+            value = _addr_attr(base, "constant")
             if value is None:
                 return None
             slot = value + (offset or 0)
@@ -1570,7 +1633,7 @@ class _FunctionExtractor:
     def _targets(self, dest: Any, address: int | None) -> list[tuple[int | None, str]]:
         """The functions a call may reach: a constant, what Binary Ninja knows about the value, or user call targets."""
         if _is_expr(dest) and _op(dest) in _CONST_TARGET_OPS:
-            value = _int_attr(dest, "constant", MAX_ADDRESS)
+            value = self.ctx.code_address(_signed_attr(dest, "constant"))
             return [] if value is None else [self.ctx.resolve(value)]
         values = _value_targets(dest, self.options.max_targets) if _is_expr(dest) else []
         if not values and address is not None:
@@ -1602,7 +1665,7 @@ class _FunctionExtractor:
             targets = self._targets(dest, address)
         memory_in = memory_out = None
         if self.options.track_memory:
-            memory_in = self._memory(_int_attr(instr, "src_memory"))
+            memory_in = self._memory(_call_src_memory(instr))
             memory_out = self._memory(_int_attr(instr, "output_dest_memory"))
         analysed = any(callee is not None and callee in self.ctx.extracted for callee, _ in targets)
         args: list[list[Any]] = []
@@ -1986,7 +2049,16 @@ def _thunk_target(ctx: _Context, func: Any) -> tuple[int | None, str] | None:
     except Exception:
         flag = None
     if flag is False:
-        return None  # Binary Ninja says it does not even start with a tail call
+        # Function.is_thunk is also False whenever the function's LLIL is not generated yet
+        # (llil_if_available is None): only then is the answer no proof, and the IL shape decides.
+        try:
+            known = func.llil_if_available is not None
+        except Exception:
+            known = True
+        if known or not _is_tiny(func):
+            # Binary Ninja says it does not even start with a tail call; or the function is too large to be
+            # a thunk, and reading its MLIL here would generate IL for functions a limited run never analyses.
+            return None
     ssa = _ssa_function(func)
     if ssa is None:
         return None
@@ -2007,19 +2079,30 @@ def _thunk_target(ctx: _Context, func: Any) -> tuple[int | None, str] | None:
         return None  # a tail call that changes its arguments is a real function, not a thunk
     dest = getattr(body[-1], "dest", None)
     if _is_expr(dest) and _op(dest) in _CONST_TARGET_OPS:
-        target = _int_attr(dest, "constant", MAX_ADDRESS)
+        target = ctx.code_address(_signed_attr(dest, "constant"))
         if target is None:
             return None
         return target, ctx.name_at(target)
     if _is_expr(dest) and _op(dest) in _LOAD_OPS:
         slot = getattr(dest, "src", None)
         if _is_expr(slot) and _op(slot) in _CONST_TARGET_OPS:
-            address = _int_attr(slot, "constant", MAX_ADDRESS)
+            address = _addr_attr(slot, "constant")
             if address is not None:
                 name = ctx.name_at(address)
                 if name:
                     return None, name
     return None
+
+
+def _is_tiny(func: Any) -> bool:
+    """``func`` spans fewer than :data:`_MAX_UNPROVEN_THUNK_BYTES` (read without generating any IL)."""
+    try:
+        low, high = func.lowest_address, func.highest_address
+    except Exception:
+        return False
+    if not all(isinstance(value, int) and not isinstance(value, bool) for value in (low, high)):
+        return False
+    return 0 <= high - low < _MAX_UNPROVEN_THUNK_BYTES
 
 
 def _passes_parameters_through(func: Any, instr: Any) -> bool:
@@ -2122,7 +2205,10 @@ def _select_functions(
         return callees
 
     if options.roots:
-        scope = set(reachable_functions(edges(), [root for root in options.roots if root in dict(functions)]))
+        # A root that is itself a thunk (a j_ wrapper, a PLT stub) stands for the function it leads to.
+        roots = [ctx.thunks[root][0] if root in ctx.thunks else root for root in options.roots]
+        starts = dict(functions)
+        scope = set(reachable_functions(edges(), [root for root in roots if root is not None and root in starts]))
         inside = [(start, func) for start, func in functions if start in scope]
         stats.out_of_scope = len(functions) - len(inside)
         functions = inside

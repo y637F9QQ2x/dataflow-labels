@@ -330,10 +330,31 @@ def syscall(output: Iterable[SSAVariable], params: Iterable[Any], *, address: in
     )
 
 
-def call_untyped(output: Iterable[SSAVariable], dest: Any, params: Iterable[Any], *, address: int = 0) -> MediumLevelILInstruction:
-    wrapper = _expr("MLIL_CALL_PARAM_SSA", src=list(params), src_memory=0)
+def call_untyped(
+    output: Iterable[SSAVariable],
+    dest: Any,
+    params: Iterable[Any],
+    *,
+    address: int = 0,
+    params_src_memory: int = 0,
+    output_dest_memory: int | None = None,
+    wrapped: bool = False,
+) -> MediumLevelILInstruction:
+    """Like Binary Ninja 6.0's ``MediumLevelILCallUntypedSsa``: no ``src_memory``; the memory version read is
+    ``params_src_memory`` (kept on the ``MLIL_CALL_PARAM_SSA`` wrapper, which ``params`` unwraps).
+
+    ``wrapped`` returns the wrapper itself from ``params`` and drops ``params_src_memory``: a shape Binary
+    Ninja 6.0 does not have, kept only to exercise the adapter's defensive fallback.
+    """
+    wrapper = _expr("MLIL_CALL_PARAM_SSA", src=list(params), src_memory=params_src_memory)
     return MediumLevelILInstruction(
-        "MLIL_CALL_UNTYPED_SSA", address, output=list(output), output_dest_memory=None, dest=dest, params=wrapper, src_memory=0
+        "MLIL_CALL_UNTYPED_SSA",
+        address,
+        output=list(output),
+        output_dest_memory=output_dest_memory,
+        dest=dest,
+        params=wrapper if wrapped else list(wrapper.src),
+        **({} if wrapped else {"params_src_memory": params_src_memory}),
     )
 
 

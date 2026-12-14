@@ -168,14 +168,18 @@ with an error message instead of silently falling back. The report names the
 rules it used (for stored rules: the file and when it was loaded).
 
 The in-app report lists at most 2000 alerts (most severe first) and says how
-many more there are; the exports contain all of them. Warnings in the report
+many more there are; the exports contain all of them. Its Traces section stops
+after about 2 MiB of text and says how many traces it leaves out; the JSON
+export contains every trace. Warnings in the report
 name the addresses and labels involved, for example the manual sources that
 labeled nothing.
 
 *Show Report*, *Show Labels Here*, *Clear Results* and the exports read the
-stored results in a cancellable background task. While a run or one of these
-commands works on a view, starting another of them says that Dataflow Labels
-is already working on it.
+stored results in a cancellable background task. *Add Source Here...* and
+*Mark Sink Here...* inspect the code at the address in one too (their
+questions still appear as dialogs), and *Reload Rules for This View* reads its
+file in one. While a run or one of these commands works on a view, starting
+another of them says that Dataflow Labels is already working on it.
 
 Comments are added below an existing comment, never instead of it. An address
 is not commented when its existing comment and the new text together would
@@ -275,7 +279,9 @@ found, without decorations, or without decorations and leading underscores
 `__imp__`, `_imp_`, `_imp__`, `j_`, `__isoc99_`, `__isoc23_` and `module!`,
 a leading `@`, and everything from the first remaining `@` (as in `recv@plt`,
 `recv@@GLIBC_2.2.5`, `_Sleep@4` or `@name@8`). MSVC-mangled names
-(`?name@@...`) keep their `@`.
+(`?name@@...`) keep their `@`. A name starting with `__imp__` is also tried
+as the import of an underscore-prefixed function (`__imp__wsystem` matches
+`_wsystem` as well as `wsystem`).
 
 ### Built-in rules
 

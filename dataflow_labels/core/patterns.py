@@ -138,10 +138,26 @@ def name_candidates(name: str) -> tuple[str, ...]:
     raw = name[:MAX_MATCH_NAME_LENGTH]
     result = [raw]
     base = normalize_name(raw)
-    for candidate in (base, base.lstrip("_")):
+    for candidate in (base, base.lstrip("_"), _import_of_underscored(raw)):
         if candidate and candidate not in result:
             result.append(candidate)
     return tuple(result)
+
+
+def _import_of_underscored(name: str) -> str:
+    """The 64-bit reading of ``__imp__X``: the import of ``_X`` (``__imp_`` + ``_wsystem``), "" otherwise.
+
+    :func:`normalize_name` strips ``__imp__`` (the 32-bit reading, where C names carry a leading underscore),
+    which loses the underscore of an x64 function such as ``_wsystem`` or ``_dupenv_s``.
+    """
+    text = name.strip()
+    if "!" in text:
+        text = text.rsplit("!", 1)[1]
+    if text.startswith("@"):
+        text = text[1:]
+    if not text.startswith("__imp__") or len(text) <= len("__imp__"):
+        return ""
+    return normalize_name(text[len("__imp_") :])
 
 
 _VA_NAME = re.compile(

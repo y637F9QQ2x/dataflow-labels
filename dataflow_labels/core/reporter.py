@@ -86,6 +86,8 @@ LINK_PREFIX = "binaryninja://?expr="
 MAX_ORIGINS_SHOWN = 3
 MAX_CONTEXT_TEXT = 4096
 """Longest ``binary`` field and ``rules`` text of an alerts document."""
+MAX_REPORT_TRACE_CHARS = 2 << 20
+"""With ``max_rows`` (the in-app report) the traces section stops after this many characters."""
 
 _CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\u2028\u2029]")
 # Escaped text never starts a line (line breaks become spaces), so ``#``, ``-``,
@@ -506,11 +508,22 @@ def trace_text(trace: Trace, *, links: bool = False) -> str:
     return f"**{escape_markdown(trace.label)}:** {text}"
 
 
-def _traces_section(alerts: list[SinkAlert], links: bool, start: int = 1) -> list[str]:
+def _traces_section(alerts: list[SinkAlert], links: bool, start: int = 1, *, max_chars: int | None = None) -> list[str]:
+    """The traces of ``alerts``; with ``max_chars`` the lines stop once that many characters are written."""
     lines: list[str] = []
+    total = size = 0
     for number, alert in enumerate(alerts, start):
         for trace in alert.traces:
-            lines.append(f"- #{number} {trace_text(trace, links=links)}")
+            total += 1
+            if max_chars is not None and size >= max_chars:
+                continue
+            line = f"- #{number} {trace_text(trace, links=links)}"
+            size += len(line) + 1
+            lines.append(line)
+    hidden = total - len(lines)
+    if hidden:
+        noun = "trace is" if hidden == 1 else "traces are"
+        lines.extend(["", f"{hidden} more {noun} not listed here; the JSON export contains every trace."])
     if lines:
         lines = ["", "## Traces", "", "How each label reached the sink (source first):", ""] + lines
     return lines
@@ -558,7 +571,10 @@ def to_markdown(
         if hidden:
             noun = "alert is" if hidden == 1 else "alerts are"
             lines.extend(["", f"{hidden} more {noun} not listed here; the JSON export contains every alert."])
-        lines.extend(_traces_section(shown, links))
+        if max_rows is None:
+            lines.extend(_traces_section(shown, links))
+        else:
+            lines.extend(_traces_section(shown, links, max_chars=MAX_REPORT_TRACE_CHARS))
     counts_list = list(label_counts)
     if counts_list:
         lines.extend(["", "## Labels", "", "| Label | Color | Labeled variables |", "| --- | --- | --- |"])

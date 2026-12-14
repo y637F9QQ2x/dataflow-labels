@@ -649,7 +649,7 @@ def run_propagation(
         priority=extract_stats.priority,
         unknown_writes=request.extract.unknown_writes,
     )
-    if analysis.stats.reason == "cancelled":
+    if analysis.stats.reason == "cancelled" or is_cancelled():
         adapter.log_info("propagation cancelled")
         return None
     report_progress(f"{TITLE}: annotating")
@@ -674,6 +674,9 @@ def run_propagation(
         extra["scope"] = request.scope[:1024]
     # Results that cannot be stored must fail here, before the view is touched.
     build_snapshot(analysis, variables, variables_truncated, (), extra)
+    if is_cancelled():  # the last point before the view is touched: a late Cancel still keeps it unchanged
+        adapter.log_info("propagation cancelled")
+        return None
     previous = _previous_snapshot(view)
     stored: list[Snapshot] = []
 
@@ -687,9 +690,21 @@ def run_propagation(
         adapter.log_warn(warning)
     adapter.log_info(
         f"{_plural(len(snapshot.alerts), 'alert')}, {_plural(len(snapshot.variables), 'labeled variable')} "
-        f"in {_plural(int(snapshot.stat('extract_functions', 0)), 'function')}"
+        f"in {_plural(_count(snapshot, 'extract_functions'), 'function')}"
     )
     return snapshot
+
+
+def _count(snapshot: Snapshot, key: str) -> int:
+    """A count statistic of ``snapshot``; 0 when it is missing or not an integer (a corrupt or foreign snapshot)."""
+    value = snapshot.stat(key, 0)
+    return int(value) if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _flag(snapshot: Snapshot, key: str, default: bool) -> bool:
+    """A yes/no statistic of ``snapshot``; ``default`` when it is missing or not a bool or integer."""
+    value = snapshot.stat(key, default)
+    return bool(value) if isinstance(value, int) else default
 
 
 def _warnings(snapshot: Snapshot, fingerprint: str | None = None) -> list[str]:
@@ -707,15 +722,15 @@ def _warnings(snapshot: Snapshot, fingerprint: str | None = None) -> list[str]:
             "check the rules ('Rules > Export Active Rules...') or add a source with 'Add Source Here...'"
         )
     reason = stat("reason", "")
-    if not stat("complete", True) and reason == "max_iterations":
+    if not _flag(snapshot, "complete", True) and reason == "max_iterations":
         warnings.append(
             f"propagation stopped at the Maximum Iterations limit ({SETTING_MAX_ITERATIONS}); "
             "the result is a subset of what a complete run finds: nothing extra, but some labels may be missing"
         )
-    elif not stat("complete", True) and reason != "max_vars":
+    elif not _flag(snapshot, "complete", True) and reason != "max_vars":
         warnings.append(f"propagation stopped early ({reason or 'unknown reason'}); some labels may be missing")
-    over, relevant = int(stat("extract_over_limit", 0)), int(stat("extract_relevant_skipped", 0))
-    without, failed, skipped = int(stat("extract_without_il", 0)), int(stat("extract_failed", 0)), int(stat("skipped_functions", 0))
+    over, relevant = _count(snapshot, "extract_over_limit"), _count(snapshot, "extract_relevant_skipped")
+    without, failed, skipped = _count(snapshot, "extract_without_il"), _count(snapshot, "extract_failed"), _count(snapshot, "skipped_functions")
     if over:
         warnings.append(
             f"{_plural(over, 'function')} beyond the function limit {_was(over)} not analyzed "
@@ -735,22 +750,22 @@ def _warnings(snapshot: Snapshot, fingerprint: str | None = None) -> list[str]:
             f"{_plural(skipped, 'function')} did not fit the variable budget; calls to {'it' if skipped == 1 else 'them'} "
             f"were treated as calls to unanalyzed code (Maximum Variables, {SETTING_MAX_VARIABLES})"
         )
-    degraded = int(stat("extract_reach_degraded", 0))
+    degraded = _count(snapshot, "extract_reach_degraded")
     if degraded:
         warnings.append(
             f"{_plural(degraded, 'function')} had too many control flow paths to order {'its' if degraded == 1 else 'their'} "
             "memory accesses exactly; the rest of the memory of each was treated flow-insensitively (more labels, never fewer)"
         )
-    if stat("flows_truncated", False):
+    if _flag(snapshot, "flows_truncated", False):
         warnings.append("too many propagator flows; some were dropped")
-    dropped = int(stat("alerts_truncated", 0))
+    dropped = _count(snapshot, "alerts_truncated")
     if dropped:
         warnings.append(
             f"too many alerts to store; the {dropped} least severe {'alert was' if dropped == 1 else 'alerts were'} dropped"
         )
     if snapshot.variables_truncated:
         warnings.append("too many labeled variables to store; the stored list is incomplete")
-    if stat("annotations_truncated", False):
+    if _flag(snapshot, "annotations_truncated", False):
         warnings.append("too many annotations; some instructions were not annotated")
     if stat("snapshot_reduced", ""):
         warnings.append(f"the stored results were too large and were reduced ({stat('snapshot_reduced')} dropped)")
@@ -767,7 +782,7 @@ def _warnings(snapshot: Snapshot, fingerprint: str | None = None) -> list[str]:
 
 def _status(snapshot: Snapshot) -> str:
     stat = snapshot.stat
-    if stat("complete", True):
+    if _flag(snapshot, "complete", True):
         return "complete"
     reason = str(stat("reason", ""))
     return _REASONS.get(reason, f"incomplete ({reason or 'unknown reason'})")
@@ -780,7 +795,7 @@ def _summary(snapshot: Snapshot, fingerprint: str | None = None) -> list[tuple[s
         lines.append(("Scope", f"functions reachable from {stat('scope')}"))
     analyzed = f"{stat('extract_functions', 0)} of {stat('extract_total_functions', 0)}"
     if stat("extract_thunks", 0):
-        analyzed += f" ({_plural(int(stat('extract_thunks')), 'thunk')} resolved to their targets)"
+        analyzed += f" ({_plural(_count(snapshot, 'extract_thunks'), 'thunk')} resolved to their targets)"
     if stat("extract_out_of_scope", 0):
         analyzed += f"; {stat('extract_out_of_scope')} out of scope"
     lines.extend(
@@ -789,25 +804,26 @@ def _summary(snapshot: Snapshot, fingerprint: str | None = None) -> list[tuple[s
             ("Variables", f"{stat('variables', 0)} ({stat('labeled_variables', 0)} labeled)"),
             (
                 "Propagation",
-                f"{_status(snapshot)}; {_plural(int(stat('iterations', 0)), 'iteration')}, "
-                f"{_plural(int(stat('contexts', 0)), 'context')}",
+                f"{_status(snapshot)}; {_plural(_count(snapshot, 'iterations'), 'iteration')}, "
+                f"{_plural(_count(snapshot, 'contexts'), 'context')}",
             ),
         ]
     )
     settings = recorded_settings(snapshot)
     if settings:
         lines.append(("Settings", _settings_text(settings)))
-    resolved, unresolved, named = stat("extract_resolved_indirect", 0), stat("extract_unresolved_indirect", 0), stat("extract_named_syscalls", 0)
+    resolved, unresolved = _count(snapshot, "extract_resolved_indirect"), _count(snapshot, "extract_unresolved_indirect")
+    named = _count(snapshot, "extract_named_syscalls")
     if resolved or unresolved or named:
         lines.append(
             (
                 "Calls",
-                f"{_plural(int(resolved), 'indirect call')} resolved, {unresolved} unresolved; "
-                f"{_plural(int(named), 'system call')} named",
+                f"{_plural(resolved, 'indirect call')} resolved, {unresolved} unresolved; "
+                f"{_plural(named, 'system call')} named",
             )
         )
     if stat("manual_sources", 0) or stat("manual_sinks", 0):
-        lines.append(("Manual", f"{_plural(int(stat('manual_sources', 0)), 'source')}, {_plural(int(stat('manual_sinks', 0)), 'sink')}"))
+        lines.append(("Manual", f"{_plural(_count(snapshot, 'manual_sources'), 'source')}, {_plural(_count(snapshot, 'manual_sinks'), 'sink')}"))
     lines.append(("Annotations", str(len(snapshot.annotations))))
     for warning in _warnings(snapshot, fingerprint):
         lines.append(("Warning", warning))
@@ -1099,7 +1115,19 @@ def _would_label(view: Any, source: ManualSource) -> bool:
     return any(info.function_start and info.parameters for info in infos)
 
 
+def _choose_from_task(prompt: str, choices: list[str]) -> int | None:
+    """:func:`_choose` from a background task: the dialog runs on the UI thread."""
+    answer = _on_main_thread_and_wait(lambda: _choose(prompt, choices))
+    return answer if isinstance(answer, int) and not isinstance(answer, bool) else None
+
+
 def _cmd_add_source(view: Any, address: int) -> None:
+    # Inspecting extracts the containing function's MLIL SSA (and reading the rules may read a file):
+    # that runs in a cancellable task holding the view, with the questions asked on the UI thread.
+    _start_command(view, f"adding a source at {address:#x}", lambda task: _add_source(task, view, address))
+
+
+def _add_source(task: _CommandTask, view: Any, address: int) -> None:
     active = active_rules(view)
     names = list(active.rules.label_names)
     if not names:
@@ -1107,18 +1135,23 @@ def _cmd_add_source(view: Any, address: int) -> None:
         return
     sources = set(_manual_sources(view))
     targets = _source_targets(view, address)
+    if task.cancelled:
+        return
     picked = 0
     if len(targets) > 1:
-        choice = _choose(f"What should get the label at {address:#x}?", [text for text, _, _ in targets])
+        choice = _choose_from_task(f"What should get the label at {address:#x}?", [text for text, _, _ in targets])
         if choice is None:
             return
         picked = choice
     description, target, index = targets[picked]
-    choice = _choose(f"Label for {description[0].lower() + description[1:]}", names)
+    choice = _choose_from_task(f"Label for {description[0].lower() + description[1:]}", names)
     if choice is None:
         return
     source = ManualSource(address, names[choice], target, index)
-    if not _would_label(view, source) and not _confirm(
+    labels = _would_label(view, source)
+    if task.cancelled:
+        return
+    if not labels and not _confirm_from_task(
         f"In the current analysis nothing at {address:#x} matches this source ({source.describe()}), so it "
         "would label nothing. Add it anyway?"
     ):
@@ -1139,7 +1172,14 @@ def _cmd_remove_sources(view: Any, address: int) -> None:
 
 
 def _cmd_mark_sink(view: Any, address: int) -> None:
+    # Like Add Source Here: the inspection runs in a cancellable task, the questions on the UI thread.
+    _start_command(view, f"marking a sink at {address:#x}", lambda task: _mark_sink(task, view, address))
+
+
+def _mark_sink(task: _CommandTask, view: Any, address: int) -> None:
     infos = _inspect(view, address)
+    if task.cancelled:
+        return
     call = next((info for info in infos if info.call_arguments is not None), None)
     if call is None:
         _message(f"There is no call at {address:#x}; a manual sink marks the arguments of a call.")
@@ -1150,11 +1190,11 @@ def _cmd_mark_sink(view: Any, address: int) -> None:
         return
     callee = call.callee_name or "this call"
     options = [f"Every argument of {callee}"] + [f"Argument {position}" for position in range(count)]
-    choice = _choose(f"Which argument of {callee} must not receive labeled data?", options)
+    choice = _choose_from_task(f"Which argument of {callee} must not receive labeled data?", options)
     if choice is None:
         return
     severities = list(reversed(SEVERITIES))
-    level = _choose("Severity of the alert", severities)
+    level = _choose_from_task("Severity of the alert", severities)
     if level is None:
         return
     params = () if choice == 0 else (choice - 1,)
@@ -1331,8 +1371,33 @@ def _store_rules_file(view: Any, path: str) -> RuleSet:
         raise DataflowError(f"{path} is not a valid rules file: {exc}") from None
     adapter.store_view_rules(view, data.decode("utf-8-sig"))
     loaded = datetime.datetime.now().strftime("%Y-%m-%d %H:%M")
-    adapter.store_rules_origin(view, json.dumps({"path": path, "loaded": loaded}))
+    adapter.store_rules_origin(view, _origin_document(path, loaded))
     return rules
+
+
+MAX_ORIGIN_TEXT = 4096
+"""The length of the rules origin that :func:`bn_adapter.store_rules_origin` keeps."""
+
+
+def _origin_escape(char: str) -> str:
+    code = ord(char)
+    # What load_rules_origin would replace with "?" (C1 controls, line separators, surrogates) stays escaped.
+    if 0x7F <= code <= 0x9F or code in (0x2028, 0x2029) or 0xD800 <= code <= 0xDFFF:
+        return f"\\u{code:04x}"
+    return char
+
+
+def _origin_document(path: str, loaded: str) -> str:
+    """The rules origin as JSON that fits :data:`MAX_ORIGIN_TEXT` whole (stored text is never cut).
+
+    Non-ASCII characters are kept as they are (an escaped CJK character takes six); a path that still does
+    not fit is left out, so the view's rules cannot be reloaded instead of the origin becoming unreadable.
+    """
+    text = "".join(_origin_escape(char) for char in json.dumps({"path": path, "loaded": loaded}, ensure_ascii=False))
+    if len(text) <= MAX_ORIGIN_TEXT:
+        return text
+    adapter.log_warn("the rules file path is too long to store; 'Reload Rules for This View' is not available for it")
+    return json.dumps({"loaded": loaded})
 
 
 def _rules_summary(rules: RuleSet) -> str:
@@ -1359,8 +1424,13 @@ def _cmd_reload_rules(view: Any) -> None:
     if not path:
         _message("This view's rules were not loaded from a file that can be reloaded; use 'Load Rules for This View...'.")
         return
-    rules = _store_rules_file(view, path)
-    _message(f"Reloaded the rules from {path}: {_rules_summary(rules)}. Run 'Run Propagation' to apply them.")
+
+    def reload_rules(task: _CommandTask) -> None:
+        # The stored path may name a network share that blocks for long: it is read off the UI thread.
+        rules = _store_rules_file(view, path)
+        _message(f"Reloaded the rules from {path}: {_rules_summary(rules)}. Run 'Run Propagation' to apply them.")
+
+    _start_command(view, "reloading the rules", reload_rules)
 
 
 def _cmd_forget_rules(view: Any) -> None:
