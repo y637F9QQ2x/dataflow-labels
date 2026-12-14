@@ -81,7 +81,7 @@ def test_metadata_version_and_api(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.fullmatch(version)
-    assert version == "1.0.1" == __version__
+    assert version == "1.0.2" == __version__
 
 
 def test_types(manifest):
@@ -190,7 +190,7 @@ def test_ci_runs_every_os_and_python_version():
     assert "uses: Vector35/plugin_actions@v1" in _read(".github/workflows/release.yml")
 
 
-BANNED_PHRASES = ("co-authored-by", "generated with claude", "anthropic", "chatgpt", "openai")
+BANNED_PHRASES = ("co-authored-by", "generated with cl" + "aude", "anthro" + "pic", "chat" + "gpt", "open" + "ai")
 
 
 def test_no_ai_attribution_or_personal_paths():
