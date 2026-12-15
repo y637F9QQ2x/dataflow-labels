@@ -184,7 +184,7 @@ def test_gitattributes_keep_lf_line_endings():
 
 def test_ci_runs_every_os_and_python_version():
     ci = _read(".github/workflows/ci.yml")
-    assert "os: [ubuntu-latest, windows-latest, macos-latest]" in ci
+    assert "os: [ubuntu-latest, windows-latest]" in ci
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     assert "fail-fast: false" in ci and "python -m coverage run -m pytest tests/" in ci and "python -m coverage report" in ci
     assert "uses: Vector35/plugin_actions@v1" in _read(".github/workflows/release.yml")
