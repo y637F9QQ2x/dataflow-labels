@@ -151,6 +151,34 @@ def test_bases_validation():
         resolve_bases({"x": [("heap", 1)]})
 
 
+@pytest.mark.parametrize(
+    "atoms",
+    [{"x": [("var", ["unhashable"])]}, {"x": [("local", {"a": 1})]}, {"x": 5}, {"x": None}],
+)
+def test_malformed_bases_raise_model_errors(atoms):
+    with pytest.raises(ModelError):
+        resolve_bases(atoms)
+
+
+@pytest.mark.parametrize(
+    ("blocks", "successors"),
+    [
+        ([()], None),
+        ([(1,)], None),
+        ([(0, 1, 2)], None),
+        ([("a", 2), (1, 3)], None),
+        ([(1, 2), (0, None)], None),
+        ([(0, 1)], [5]),
+        ([5], None),
+        (5, None),
+        ([(0, 1)], 7),
+    ],
+)
+def test_malformed_blocks_raise_model_errors(blocks, successors):
+    with pytest.raises(ModelError):
+        Reachability(blocks, successors)
+
+
 def test_object_names():
     assert object_text(("root", "buf#1")) == "*buf#1"
     assert object_text(("root", "key"), display="p#0") == "*p#0"

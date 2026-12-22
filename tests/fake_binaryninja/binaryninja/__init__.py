@@ -12,6 +12,7 @@ to interoperate with the real API.
 from __future__ import annotations
 
 import contextlib
+import copy
 import itertools
 import json
 from typing import Any, Callable, Iterator
@@ -842,7 +843,13 @@ class Function:
             self.comments[addr] = old
 
     def get_instr_highlight(self, addr: int, arch: Any = None) -> HighlightColor:
-        return self.highlights.get(addr, HighlightColor(color=HighlightStandardColor.NoHighlightColor))
+        # Like the real core: a fresh HighlightColor built from the BNHighlightColor struct, whose
+        # color and mix_color fields are c_uint8, so they read back as plain ints (not enum members).
+        stored = self.highlights.get(addr, HighlightColor(color=HighlightStandardColor.NoHighlightColor))
+        result = copy.copy(stored)
+        result.color = int(stored.color)
+        result.mix_color = int(stored.mix_color)
+        return result
 
     def set_user_instr_highlight(self, addr: int, color: Any, arch: Any = None) -> None:
         value = _as_highlight(color)

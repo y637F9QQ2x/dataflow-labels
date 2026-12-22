@@ -349,7 +349,10 @@ through `msg.msg_iov`) and the buffers that pointers loaded from it point to.
   them count as calls to unanalyzed code. The report lists every such cut. A
   cancelled run stores nothing and leaves the previous results in place.
 * **Traces** show one path per label (there may be others), with at most 64
-  steps.
+  steps. Only the first 5000 alerts of a run are traced, and at most 4 labels
+  per alert; a run keeps at most 4000000 provenance records, and traces
+  through label gains past that end early. The report says when any of this
+  happened.
 * At most 250000 labeled variables, 250000 annotations and 100000 alerts (the
   most severe ones) are kept per run, and the annotations of a run are kept
   within 24 MiB of stored text (later instructions are not annotated). Stored

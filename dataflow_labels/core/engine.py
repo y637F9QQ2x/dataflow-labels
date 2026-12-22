@@ -148,6 +148,8 @@ class PropagationStats:
     reason: str = ""
     skipped_functions: tuple[int, ...] = ()
     grown_contexts: int = 0
+    # Provenance records not kept once MAX_PROVENANCE ran out (traces through those label gains end early).
+    dropped_provenance: int = 0
 
     def as_dict(self) -> dict[str, int | bool | str]:
         return {
@@ -627,6 +629,7 @@ class PropagationEngine:
             reason=reason,
             skipped_functions=tuple(skipped),
             grown_contexts=run.grown,
+            dropped_provenance=run.provenance_dropped,
         )
         return result
 
@@ -801,6 +804,7 @@ class _Run:
         self.global_values = [0] * global_count
         self.global_prov: dict[tuple[int, int], tuple[int, int]] = {}
         self.provenance_left = MAX_PROVENANCE
+        self.provenance_dropped = 0
         self.global_funcs: dict[int, list[int]] = {}
         for func in sorted(models):
             for gid in models[func].global_nodes:
@@ -978,6 +982,7 @@ class _Run:
     def record(self, entry: _Entry, node: int, mask: int, why: tuple[Any, ...]) -> None:
         """Remember that ``node`` gained ``mask`` because of ``why`` (within the provenance budget)."""
         if self.provenance_left <= 0:
+            self.provenance_dropped += 1
             return
         self.provenance_left -= 1
         bucket = entry.prov.get(node)

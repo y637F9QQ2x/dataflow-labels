@@ -16,6 +16,8 @@ from dataflow_labels.core.analysis import (
     plan_annotations,
     preferred_label,
 )
+from dataflow_labels.core import analysis as analysis_module
+from dataflow_labels.core import engine as engine_module
 from dataflow_labels.core.engine import Budget
 from dataflow_labels.core.errors import ModelError
 from dataflow_labels.core.models import CallSite, FunctionInfo, Kind, Label, LabelSet, Program, SSADef, SSAVar
@@ -186,6 +188,40 @@ def test_build_snapshot_round_trips():
     assert decode_snapshot(encode_snapshot(snapshot)) == snapshot
     plain = build_snapshot(analysis, variables, False, ())
     assert plain.stat("rules") is None
+
+
+def test_trace_caps_are_counted_and_stored(monkeypatch):
+    whole = analyze(sample_program(), default_rules())
+    assert whole.untraced_alerts == 0 and whole.untraced_labels == 0 and whole.stats.dropped_provenance == 0
+    assert all(alert.traces for alert in whole.alerts)
+    plain = build_snapshot(whole, (), False, ())
+    for key in ("untraced_alerts", "untraced_labels", "dropped_provenance"):
+        assert plain.stat(key) is None, key
+    monkeypatch.setattr(analysis_module, "MAX_TRACED_ALERTS", 1)
+    capped = analyze(sample_program(), default_rules())
+    assert len(capped.alerts) == 2 and capped.alerts[0].traces and not capped.alerts[1].traces
+    assert capped.untraced_alerts == 1 and capped.untraced_labels == 0
+    monkeypatch.setattr(analysis_module, "MAX_TRACES_PER_ALERT", 0)
+    labels = analyze(sample_program(), default_rules())
+    assert labels.untraced_alerts == 1
+    assert labels.untraced_labels == len(labels.alerts[0].labels_at_site) > 0
+    snapshot = build_snapshot(labels, (), False, ())
+    assert snapshot.stat("untraced_alerts") == 1 and snapshot.stat("untraced_labels") == labels.untraced_labels
+    assert decode_snapshot(encode_snapshot(snapshot)) == snapshot
+    untraced = analyze(sample_program(), default_rules(), traces=False)
+    assert untraced.untraced_alerts == 0 and untraced.untraced_labels == 0  # nothing asked for, nothing missing
+
+
+def test_exhausted_provenance_is_counted_and_stored(monkeypatch):
+    monkeypatch.setattr(engine_module, "MAX_PROVENANCE", 0)
+    analysis = analyze(sample_program(), default_rules())
+    assert analysis.stats.dropped_provenance > 0 and analysis.stats.complete
+    assert any(trace.truncated for alert in analysis.alerts for trace in alert.traces)
+    snapshot = build_snapshot(analysis, (), False, ())
+    assert snapshot.stat("dropped_provenance") == analysis.stats.dropped_provenance
+    monkeypatch.setattr(engine_module, "MAX_PROVENANCE", 1)
+    one = analyze(sample_program(), default_rules())
+    assert one.stats.dropped_provenance == analysis.stats.dropped_provenance - 1
 
 
 def test_plan_skips_sites_without_anything_to_show():

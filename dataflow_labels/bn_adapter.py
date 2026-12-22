@@ -2452,6 +2452,12 @@ def binary_context(view: Any) -> dict[str, str]:
 
 
 def _standard_name(value: Any) -> str:
+    if isinstance(value, int) and not isinstance(value, bool) and not hasattr(value, "name"):
+        # The real get_instr_highlight copies the core struct's c_uint8 fields: color and mix_color are plain ints.
+        try:
+            value = bn.HighlightStandardColor(value)
+        except Exception:
+            return "none"
     name = getattr(value, "name", None)
     if not isinstance(name, str):
         return "none"

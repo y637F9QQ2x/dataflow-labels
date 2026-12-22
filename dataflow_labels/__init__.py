@@ -1,3 +1,3 @@
 """Dataflow Labels: user-defined taint propagation over SSA."""
 
-__version__ = "1.0.3"
+__version__ = "1.0.4"

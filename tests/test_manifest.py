@@ -29,7 +29,7 @@ REQUIRED = {
 }
 VERSION_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 ALLOWED_TYPES = {"core", "ui", "architecture", "binaryview", "helper", "sync"}
-FORBIDDEN_NAME_WORDS = ("binary ninja", "binja", "plugin", "extension")
+FORBIDDEN_NAME_WORDS = ("binary ninja", "binaryninja", "binja", "plugin", "extension")
 PLATFORMS = ["Darwin", "Linux", "Windows"]
 LICENSE_TEXT = """MIT License
 
@@ -81,7 +81,7 @@ def test_metadata_version_and_api(manifest):
 def test_version(manifest):
     version = manifest["version"]
     assert VERSION_RE.fullmatch(version)
-    assert version == "1.0.3" == __version__
+    assert version == "1.0.4" == __version__
 
 
 def test_types(manifest):
@@ -185,6 +185,7 @@ def test_gitattributes_keep_lf_line_endings():
 def test_ci_runs_every_os_and_python_version():
     ci = _read(".github/workflows/ci.yml")
     assert "os: [ubuntu-latest, windows-latest]" in ci
+    assert "macos" not in ci.lower()
     assert 'python-version: ["3.10", "3.11", "3.12", "3.13"]' in ci
     assert "fail-fast: false" in ci and "python -m coverage run -m pytest tests/" in ci and "python -m coverage report" in ci
     assert "uses: Vector35/plugin_actions@v1" in _read(".github/workflows/release.yml")

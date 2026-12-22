@@ -141,19 +141,23 @@ class Reachability:
         self.degraded = False
         if blocks is None:
             return
-        ranges = [tuple(item) for item in blocks]
-        links = [tuple(item) for item in (successors or [() for _ in ranges])]
+        try:
+            ranges = [tuple(item) for item in blocks]
+            links = [tuple(item) for item in (successors or [() for _ in ranges])]
+        except TypeError:
+            raise ModelError("Reachability needs iterable block ranges and successor lists") from None
         if len(links) != len(ranges):
             raise ModelError("Reachability needs one successor list per block")
         if not ranges or len(ranges) > MAX_BLOCKS:
             return
+        for item in ranges:
+            if len(item) != 2 or not all(isinstance(value, int) and not isinstance(value, bool) for value in item):
+                raise ModelError("block ranges are pairs of instruction indices")
         order = sorted(range(len(ranges)), key=lambda i: ranges[i][0])
         position = {old: new for new, old in enumerate(order)}
         previous_end = None
         for old in order:
             start, end = ranges[old]
-            if not isinstance(start, int) or not isinstance(end, int) or isinstance(start, bool) or isinstance(end, bool):
-                raise ModelError("block ranges are pairs of instruction indices")
             if start < 0 or end <= start or (previous_end is not None and start < previous_end):
                 return  # overlapping or empty blocks: stay flow-insensitive
             previous_end = end
@@ -245,10 +249,18 @@ def resolve_bases(
     for var, items in atoms.items():
         uses: list[Hashable] = []
         found: set[tuple[str, Any]] = set()
+        try:
+            items = tuple(items)
+        except TypeError:
+            raise ModelError("the pointer atoms of a variable must be iterable") from None
         for atom in items:
             if not isinstance(atom, tuple) or len(atom) != 2:
                 raise ModelError("a pointer atom is a (kind, key) pair")
             kind, key = atom
+            try:
+                hash(key)
+            except TypeError:
+                raise ModelError("a pointer atom key must be hashable") from None
             if kind == "var":
                 if key != var:
                     uses.append(key)

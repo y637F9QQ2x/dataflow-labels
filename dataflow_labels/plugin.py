@@ -17,7 +17,15 @@ from typing import Any, Callable
 import binaryninja as bn
 
 from . import bn_adapter as adapter
-from .core.analysis import analyze, build_snapshot, cap_alerts, labeled_variables, plan_annotations
+from .core.analysis import (
+    MAX_TRACED_ALERTS,
+    MAX_TRACES_PER_ALERT,
+    analyze,
+    build_snapshot,
+    cap_alerts,
+    labeled_variables,
+    plan_annotations,
+)
 from .core.engine import UNKNOWN_CALL_POLICIES, Budget
 from .core.errors import DataflowError, NewerFormatError
 from .core.reporter import escape_markdown, render_location, to_json, to_markdown
@@ -758,6 +766,20 @@ def _warnings(snapshot: Snapshot, fingerprint: str | None = None) -> list[str]:
         )
     if _flag(snapshot, "flows_truncated", False):
         warnings.append("too many propagator flows; some were dropped")
+    untraced = _count(snapshot, "untraced_alerts")
+    if untraced:
+        warnings.append(
+            f"at least {_plural(untraced, 'alert')} without traces: only the first {MAX_TRACED_ALERTS} alerts of a run are traced"
+        )
+    untraced = _count(snapshot, "untraced_labels")
+    if untraced:
+        warnings.append(
+            f"{_plural(untraced, 'label')} of alerts {_was(untraced)} not traced: "
+            f"at most {MAX_TRACES_PER_ALERT} labels are traced per alert"
+        )
+    lost = _count(snapshot, "dropped_provenance")
+    if lost:
+        warnings.append(f"traces may be incomplete: at least {_plural(lost, 'provenance record')} {_was(lost)} not kept")
     dropped = _count(snapshot, "alerts_truncated")
     if dropped:
         warnings.append(

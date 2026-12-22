@@ -73,6 +73,9 @@ class Analysis:
     labels: Mapping[SSAVar, LabelSet]
     alerts: tuple[SinkAlert, ...]
     stats: PropagationStats
+    # Alerts past MAX_TRACED_ALERTS (left without traces) and labels past MAX_TRACES_PER_ALERT (left untraced).
+    untraced_alerts: int = 0
+    untraced_labels: int = 0
 
 
 def _site_target(alert: SinkAlert) -> str:
@@ -169,6 +172,7 @@ def analyze(
     labels = engine.propagate()
     alerts = check_sinks(labels, program.call_sites, sinks)
     stats = engine.stats
+    untraced_alerts = untraced_labels = 0
     if traces and stats.reason != "cancelled":
         traced = []
         for number, alert in enumerate(alerts):
@@ -176,8 +180,11 @@ def analyze(
                 # A Cancel while tracing: the result is marked cancelled (and incomplete), never passed off as whole.
                 stats = dataclasses.replace(stats, complete=False, reason="cancelled")
             if number >= MAX_TRACED_ALERTS or stats.reason == "cancelled":
+                if stats.reason != "cancelled":
+                    untraced_alerts += 1
                 traced.append(alert)
                 continue
+            untraced_labels += max(0, len(alert.labels_at_site) - MAX_TRACES_PER_ALERT)
             found = []
             for label in alert.labels_at_site.sorted()[:MAX_TRACES_PER_ALERT]:
                 trace = _trace(engine, program, seeds, alert, label, labels)
@@ -185,7 +192,9 @@ def analyze(
                     found.append(trace)
             traced.append(SinkAlert(alert.site, alert.rule, alert.labels_at_site, alert.param_labels, tuple(found)))
         alerts = traced
-    return Analysis(program, rules, seeds, types.MappingProxyType(labels), tuple(alerts), stats)
+    return Analysis(
+        program, rules, seeds, types.MappingProxyType(labels), tuple(alerts), stats, untraced_alerts, untraced_labels
+    )
 
 
 def cap_alerts(alerts: Iterable[SinkAlert], limit: int | None = None) -> tuple[tuple[SinkAlert, ...], int]:
@@ -345,6 +354,12 @@ def build_snapshot(
     stats["flows"] = len(analysis.seeds.flows)
     stats["flows_truncated"] = analysis.seeds.flows_truncated
     stats["grown_contexts"] = analysis.stats.grown_contexts
+    if analysis.untraced_alerts:
+        stats["untraced_alerts"] = analysis.untraced_alerts
+    if analysis.untraced_labels:
+        stats["untraced_labels"] = analysis.untraced_labels
+    if analysis.stats.dropped_provenance:
+        stats["dropped_provenance"] = analysis.stats.dropped_provenance
     stats["unmatched_manual_sources"] = len(analysis.seeds.unmatched_manual)
     stats["unknown_manual_labels"] = len(analysis.seeds.unknown_manual_labels)
     if analysis.seeds.unmatched_manual:
