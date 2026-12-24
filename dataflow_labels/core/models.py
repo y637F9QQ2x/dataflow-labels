@@ -642,7 +642,7 @@ def _index_call_sites(call_sites: Any) -> tuple[CallSite, ...]:
 
 @dataclass(frozen=True, eq=False)
 class Program:
-    """Definitions, analysed functions and call sites of one binary.
+    """Definitions, analyzed functions and call sites of one binary.
 
     ``defs`` and ``functions`` are exposed as read-only mappings sorted by key;
     ``call_sites`` is sorted and free of duplicates.  ``contents`` lists the

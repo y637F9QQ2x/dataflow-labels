@@ -4,13 +4,13 @@ Semantics
 ---------
 Every SSA variable ``v`` gets the least set of labels satisfying
 
-* ``labels(v) ⊇ initial(v)`` (the sources),
-* ``labels(v) ⊇ labels(o)`` for every operand ``o`` of an ``ASSIGN``, ``PHI``,
+* ``labels(v)`` contains ``initial(v)`` (the sources),
+* ``labels(v)`` contains ``labels(o)`` for every operand ``o`` of an ``ASSIGN``, ``PHI``,
   ``LOAD`` or ``STORE`` definition of ``v`` (a PHI joins all incoming values),
-* ``labels(v) ⊇ labels(s)`` for every user-defined :class:`~.models.Flow` ``s -> v``,
+* ``labels(v)`` contains ``labels(s)`` for every user-defined :class:`~.models.Flow` ``s -> v``,
 * for a ``PARAM`` definition: the labels the calling context passes for that
   parameter position,
-* for a ``CALL`` definition whose callee is an analysed function (it has a
+* for a ``CALL`` definition whose callee is an analyzed function (it has a
   :class:`~.models.FunctionInfo`): the *return labels of the callee's summary*
   for the labels of the actual arguments; for any other call, the join of all
   arguments (``unknown_calls="propagate"``, the default) or nothing (``"drop"``),
@@ -26,7 +26,7 @@ A summary maps the labels a function receives in each parameter position (its
 *context*) to the labels it returns, the labels it leaves in the memory its
 parameters point to (``FunctionInfo.param_writes``) and the labels it stores
 into tracked memory (``FunctionInfo.memory_writes``).  Summaries are computed
-on demand and cached per ``(function, context)``.  After a call to an analysed
+on demand and cached per ``(function, context)``.  After a call to an analyzed
 function, the labels written through parameter ``i`` reach the call site's
 ``CallSite.writes[i]`` (the caller's buffer after the call).  Arguments at or
 beyond a variadic callee's ``varargs`` position all reach its ``<varargs>``
@@ -102,10 +102,10 @@ WITNESS_VIAS = ("source", "flow", "parameter", "return", "call", "write", "memor
 * ``source``: the variable is labeled by a source (the first step),
 * ``flow``: an operand, PHI input or rule flow in the same function,
 * ``parameter``: the caller passed it in this parameter (the step before is the argument),
-* ``return``: an analysed callee returned it (the step before is the callee's return value),
-* ``call``: an unanalysed call passed an argument's labels on to its result,
-* ``write``: an analysed callee wrote it through a pointer parameter,
-* ``memory``: an analysed callee stored it into tracked memory,
+* ``return``: an analyzed callee returned it (the step before is the callee's return value),
+* ``call``: an unanalyzed call passed an argument's labels on to its result,
+* ``write``: an analyzed callee wrote it through a pointer parameter,
+* ``memory``: an analyzed callee stored it into tracked memory,
 * ``global``: another function wrote it into a global object,
 * ``unknown``: the provenance was not recorded (budget); the path starts here."""
 
@@ -167,7 +167,7 @@ class PropagationStats:
 
 @dataclass(frozen=True)
 class Summary:
-    """One cached summary: the context a function was analysed in and what came out."""
+    """One cached summary: the context a function was analyzed in and what came out."""
 
     func: int
     params: tuple[tuple[int, LabelSet], ...]
@@ -358,7 +358,7 @@ class PropagationEngine:
     ``defs`` maps each SSA variable to its definition (an iterable of
     :class:`~.models.SSADef` is accepted too).  Keyword arguments:
 
-    * ``functions``: :class:`~.models.FunctionInfo` of every analysed function
+    * ``functions``: :class:`~.models.FunctionInfo` of every analyzed function
       (a mapping address -> info, or an iterable).  Calls to these functions
       use summaries; calls to anything else follow ``unknown_calls``.
     * ``call_sites``: :class:`~.models.CallSite` objects.  Needed for calls that

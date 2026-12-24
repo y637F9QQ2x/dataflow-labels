@@ -145,7 +145,7 @@ def analyze(
 ) -> Analysis:
     """Seed ``program`` with ``rules``, propagate, check the sinks and trace each alert back to its sources.
 
-    ``unknown_writes``: calls to unanalysed code pass the labels of all their
+    ``unknown_writes``: calls to unanalyzed code pass the labels of all their
     arguments to the memory they write (see :func:`~.rules.seed`).
     """
     seeds = seed(program, rules, manual_sources, unknown_writes=unknown_writes)

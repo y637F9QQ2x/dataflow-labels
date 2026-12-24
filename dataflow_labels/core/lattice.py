@@ -93,7 +93,7 @@ class LabelLattice:
         return self._element(a).leq(self._element(b))
 
     def update(self, old: Iterable[Label], new: Iterable[Label]) -> tuple[LabelSet, bool]:
-        """The monotone update ``old ⊔ new`` and whether it differs from ``old``."""
+        """The monotone update (``old`` joined with ``new``) and whether it differs from ``old``."""
         before = self._element(old)
         after = before.join(self._element(new))
         return after, after != before

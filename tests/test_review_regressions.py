@@ -1,4 +1,4 @@
-"""Regression tests for defects found in review: each fails on the code before its fix."""
+"""Regression tests: each fails on the code before its fix."""
 
 from __future__ import annotations
 

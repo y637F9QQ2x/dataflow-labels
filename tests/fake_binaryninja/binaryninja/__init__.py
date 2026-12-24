@@ -1,6 +1,6 @@
 """A small, inspectable stand-in for the Binary Ninja Python API.
 
-Only what Dataflow Labels uses is modelled, with the real signatures
+Only what Dataflow Labels uses is modeled, with the real signatures
 (``binaryninja`` 6.x).  Everything records what happened so tests can assert
 on it, and :func:`reset` returns the module to a pristine state.
 

@@ -28,7 +28,7 @@ use that runs before it.  Global objects are one variable per address shared
 by every function.  Pointers stored into an object are remembered, so a
 source that fills what an argument points to (``WSARecv(s, &wsabuf)``) also
 fills the buffers stored into it before (``wsabuf.buf = data``), and calls to
-analysed functions pass and receive the memory reachable from their
+analyzed functions pass and receive the memory reachable from their
 arguments.  The memory a call result points to has a variable of its own
 (``<*p#1 at 0x401004>``) that ``return`` sources label.  With *track memory*,
 accesses through pointers of unknown origin (loads, stores and call
@@ -390,16 +390,16 @@ class ExtractOptions:
     distance to the functions that call them.  ``roots`` restricts the run to
     the functions reachable from these through direct calls.
     ``writes_args(name, address, position, count)`` says whether a call to
-    unanalysed code named ``name`` at ``address`` may write the memory its
+    unanalyzed code named ``name`` at ``address`` may write the memory its
     argument ``position`` (of ``count``) points to (what the rules can label
     there); None means every call may write every argument.  Calls to the
-    analysed functions always may.  ``deep_writes_args`` (same signature)
+    analyzed functions always may.  ``deep_writes_args`` (same signature)
     says where such a call fills buffers *reachable* from the argument too
     (an ``args`` source on ``WSARecv``'s buffer array): the call then also
     writes the objects of the pointers stored into the argument's object
     before the call (``wsabuf.buf = data``), and the objects loaded
-    pointers from it point to.  Calls to analysed functions always do.
-    ``unknown_writes`` makes every call to unanalysed code write the
+    pointers from it point to.  Calls to analyzed functions always do.
+    ``unknown_writes`` makes every call to unanalyzed code write the
     objects its pointer arguments point to (except parameters declared as
     pointers to ``const``), so the analysis can give them the labels of
     all arguments.
@@ -824,7 +824,7 @@ class _Context:
         return result
 
     def writable_argument(self, address: int, position: int) -> bool:
-        """A call to unanalysed code at ``address`` may write through argument ``position`` (not a pointer to const)."""
+        """A call to unanalyzed code at ``address`` may write through argument ``position`` (not a pointer to const)."""
         if address not in self.param_types:
             types = _parameter_types(self.view, address)
             if len(self.param_types) < 100_000:
@@ -1676,7 +1676,7 @@ class _FunctionExtractor:
             objects = self._bases(expression)
             group_args: list[Any] = values + [self._read(obj) for obj in objects]
             if analysed:
-                # An analysed callee also sees the memory reachable from the argument (conn->buf).
+                # An analyzed callee also sees the memory reachable from the argument (conn->buf).
                 for obj in objects:
                     deep = _DeepRead(obj, self.index, self.instr_address)
                     self.deep_reads.append(deep)
@@ -1739,7 +1739,7 @@ class _FunctionExtractor:
     ) -> tuple[bool, bool]:
         """Whether the call writes the memory argument ``position`` points to, and the memory reachable from it.
 
-        An analysed callee does both.  Otherwise the rules decide
+        An analyzed callee does both.  Otherwise the rules decide
         (``writes_args``, ``deep_writes_args``), and with ``unknown_writes``
         every pointer argument not declared as a pointer to ``const`` is written.
         """
@@ -1785,7 +1785,7 @@ class _FunctionExtractor:
         except Exception:
             name = None
         if isinstance(name, str) and name and address is not None:
-            # An intrinsic writes no argument's memory through rules (a memory intrinsic's write is modelled above),
+            # An intrinsic writes no argument's memory through rules (a memory intrinsic's write is modeled above),
             # so every position records an empty write list: rules never fall back to labeling the pointers themselves.
             self.sites.append(
                 {
@@ -2413,7 +2413,7 @@ def analysis_idle(view: Any) -> bool:
 
 
 def binary_context(view: Any) -> dict[str, str]:
-    """``name`` and ``path`` of the analysed file and the SHA-256 of its raw bytes (when readable)."""
+    """``name`` and ``path`` of the analyzed file and the SHA-256 of its raw bytes (when readable)."""
     result: dict[str, str] = {}
     file = getattr(view, "file", None)
     path = ""

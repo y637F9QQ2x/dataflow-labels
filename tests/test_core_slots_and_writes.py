@@ -130,7 +130,7 @@ def test_builtin_rules_fill_the_buffers_of_wsarecv_and_recvmsg_deeply():
 
 
 def _unknown_program() -> Program:
-    """custom_copy(&dst, &src) (unanalysed), memcpy(&d2, &s2, n), helper(&d3) (analysed), an indirect call."""
+    """custom_copy(&dst, &src) (unanalyzed), memcpy(&d2, &s2, n), helper(&d3) (analyzed), an indirect call."""
     dst_after, src_seen = m("<dst after 0x1004>"), m("<src before 0x1004>")
     d2_after, s2_seen, d3_after, d4_after = m("<d2 after 0x1008>"), m("<s2 before 0x1008>"), m("<d3 after 0x100c>"), m("<d4 after 0x1010>")
     defs = [
@@ -158,8 +158,8 @@ def test_unknown_writes_flow_every_argument_into_the_written_memory():
     assert seed(_unknown_program(), rules).flows == (Flow(m("<s2 before 0x1008>"), m("<d2 after 0x1008>")),)
     flows = set(seed(_unknown_program(), rules, unknown_writes=True).flows)
     assert Flow(m("<src before 0x1004>"), m("<dst after 0x1004>")) in flows
-    assert Flow(v("n"), m("<d4 after 0x1010>")) in flows  # an unresolved indirect call is unanalysed code too
-    # The rules describe memcpy, and helper is analysed (its summary decides): no default flows for them.
+    assert Flow(v("n"), m("<d4 after 0x1010>")) in flows  # an unresolved indirect call is unanalyzed code too
+    # The rules describe memcpy, and helper is analyzed (its summary decides): no default flows for them.
     assert Flow(v("n"), m("<d2 after 0x1008>")) not in flows
     assert not any(flow.dst == m("<d3 after 0x100c>") for flow in flows)
     assert len(flows) == 3

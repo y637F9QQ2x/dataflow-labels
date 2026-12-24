@@ -1076,7 +1076,7 @@ def test_rules_origin_is_cut_before_it_is_cleaned(view):
 
 
 def test_rules_never_label_the_pointer_arguments_of_an_intrinsic():
-    """A memory intrinsic writes through its pointer (modelled separately); rules see no written memory there."""
+    """A memory intrinsic writes through its pointer (modeled separately); rules see no written memory there."""
     bv = bn.BinaryView()
     bv.define_user_symbol(bn.Symbol(bn.SymbolType.ImportAddressSymbol, RECV, "recv"))
     ptr, a = il.Variable("ptr"), il.Variable("a")

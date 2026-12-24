@@ -1,6 +1,6 @@
 """The memory model's pure algorithms: CFG reachability, pointer bases, call-graph ranking.
 
-Memory is modelled per *object*.  An object is one of
+Memory is modeled per *object*.  An object is one of
 
 * ``("local", name)``: an address-taken local variable (``&buf``),
 * ``("global", address)``: a global object in writable data,

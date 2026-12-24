@@ -1,7 +1,7 @@
 """Labels, sources, propagators, sanitizers and sinks, the rules file format, and seeding.
 
 A :class:`RuleSet` says which labels exist, where they come from (sources),
-how they cross calls to code that is not analysed (propagators), where they
+how they cross calls to code that is not analyzed (propagators), where they
 are removed (sanitizers) and where they must not arrive (sinks).
 :func:`seed` applies the sources, propagators and sanitizers to a
 :class:`~.models.Program`, producing the initial labels, the extra flow edges
@@ -184,11 +184,11 @@ class SourceRule:
 class PropagatorRule:
     """Labels of the ``from_args`` of a matching call reach its ``to_args`` and/or result.
 
-    Use propagators for library functions that are not analysed, such as
+    Use propagators for library functions that are not analyzed, such as
     ``strcpy`` (argument 1 to the memory argument 0 points to, and the
     result).  ``from_args`` empty means every argument; ``*_from`` adds every
     position from that one on.  With ``replace`` the call's results get only
-    what the rules give them, not the default for calls to unanalysed code.
+    what the rules give them, not the default for calls to unanalyzed code.
     """
 
     func_name_pattern: str
@@ -424,7 +424,7 @@ class RuleSet:
         an argument points to after the call: ``args`` sources, propagator
         destinations, sanitizer arguments, and manual ``arg``/``defs``
         sources at that address.  The extractor models a call's writes only
-        where this says so (calls to analysed functions always write).
+        where this says so (calls to analyzed functions always write).
         """
         return self._writer(manual_sources, deep=False)
 
@@ -798,7 +798,7 @@ def seed(
 ) -> Seeds:
     """Apply the sources, propagators and sanitizers of ``rules`` (and manual sources) to ``program``.
 
-    With ``unknown_writes``, a call to code that is not analysed and that no
+    With ``unknown_writes``, a call to code that is not analyzed and that no
     propagator or ``args`` source describes passes the labels of all its
     arguments to the memory it writes (``CallSite.writes``: the extractor
     decides which arguments a call may write through).
@@ -898,7 +898,7 @@ def seed(
                 and not matching[1]
                 and not any(rule.target == "args" for rule in matching[0])
             ):
-                # Unanalysed code the rules do not describe: what it writes may come from any argument.
+                # Unanalyzed code the rules do not describe: what it writes may come from any argument.
                 add_flows(_unique(var for group in site.args for var in group), (var for group in site.writes for var in group))
             if not site.callee_name:
                 continue
