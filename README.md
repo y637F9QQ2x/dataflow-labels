@@ -2,24 +2,24 @@
 
 User-defined taint propagation over MLIL SSA for Binary Ninja.
 
-Dataflow Labels gives data *labels* (for example `network` or `environment`)
-where user-defined *sources* produce it, propagates the labels forward along
-MLIL SSA definitions, through the memory that calls, stores and loads touch,
-and through calls between analyzed functions, and reports every place where
-labeled data reaches a *sink* (for example the command of `system`). Each
-alert comes with a *trace*: the path from the source call to the sink. The
-results are shown as a Markdown report, as comments and tags at the offending
-calls and as instruction highlights in the color of the label, and are kept in
-the analysis database.
+Dataflow Labels attaches *labels* (for example `network` or `environment`) to
+data where user-defined *sources* produce it, propagates the labels forward
+along MLIL SSA definitions, through the memory that calls, stores and loads
+touch, and through calls between analyzed functions, and reports every place
+where labeled data reaches a *sink* (for example the command of `system`).
+Each alert comes with a *trace*: the path from the source call to the sink.
+The results are shown as a Markdown report, as comments and tags at the
+offending calls and as instruction highlights in the color of the label, and
+are kept in the analysis database.
 
 The results are leads for manual review, not proof: the analysis is static and
 heuristic (see [Limitations](#limitations)).
 
 ## Installation
 
-Install it from the Extension Manager (`Plugins > Manage Extensions`) once it
-is listed there, or clone (or copy) this repository into the Binary Ninja user
-plugin folder (`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
+Install it from the Extension Manager (`Plugins > Manage Extensions`), or
+clone (or copy) this repository into the Binary Ninja user plugin folder
+(`Plugins > Open Plugin Folder...`) and restart Binary Ninja:
 
 ```
 git clone https://github.com/y637F9QQ2x/dataflow-labels
@@ -47,11 +47,10 @@ standard library and makes no network connections.
    *Add Source Here...* (for example "the memory argument 1 points to, after
    the call"); use *Mark Sink Here...* for a dangerous call the rules do not
    know. Run again.
-6. To triage one input handler of a large binary, right-click its start and
-   use *Add Source Here...* to label the parameters that carry the input (a
-   run limited to the handler does not see the sources in its callers), then
-   use *Run Propagation from This Function*. That run replaces the stored
-   results of the whole-binary run (the command asks first).
+6. To triage one input handler of a large binary, right-click its start, use
+   *Add Source Here...* to label the parameters that carry the input, then use
+   *Run Propagation from This Function*. That run replaces the stored results
+   of the whole-binary run (the command asks first).
 7. To customize more, use *Rules > Export Active Rules...*, edit the JSON (see
    [Rules files](#rules-files)) and load it with *Rules > Load Rules for This
    View...* or the *Rules File* setting.
@@ -79,8 +78,8 @@ Dataflow Labels: critical sink system (command execution): arg 0 <- network [fro
 
 ## Features
 
-1. **Extraction.** For every function the MLIL SSA form is read. Each SSA
-   variable gets one definition: an assignment, a PHI, a load, a call result, a
+1. Extraction reads the MLIL SSA form of every function. Each SSA variable
+   gets one definition: an assignment, a PHI, a load, a call result, a
    constant, or a parameter (version 0 of each parameter variable). Each call
    becomes a call site with the variables read by every argument. Thunks (PLT
    stubs, `jmp [__imp_x]`, `j_` wrappers) are not analyzed: calls through them
@@ -88,13 +87,14 @@ Dataflow Labels: critical sink system (command execution): arg 0 <- network [fro
    knows the target (a constant or a small set of values, or user call
    targets); system calls are named from the platform when the call number is a
    constant (so rules can match `execve`).
-2. **Memory.** A pointer and the memory it points to are separate values. A
-   call writes the memory its arguments point to (when a rule or an analyzed
-   callee can write it), and so do stores; a later call argument, load or return
-   through a pointer into the same object reads every write that can execute
-   before it in the control flow graph. Objects are address-taken locals
-   (`&buf`), globals in writable data (shared by all functions), whatever a
-   pointer of unknown origin (a parameter, a call result) points to, and
+2. In the memory model, a pointer and the memory it points to are separate
+   values. A call writes the memory its arguments point to (when a rule or an
+   analyzed callee can write it), and so do stores; a later call argument,
+   load or return through a pointer into the same object reads every write
+   that can execute before it in the control flow graph. Objects are
+   address-taken locals (`&buf`), globals in writable data (shared by all
+   functions), whatever a pointer of unknown origin (a parameter, a call
+   result) points to, and
    whatever the pointer kept in a memory slot points to: every load of the
    pointer from the same slot (`conn->buf`, the global `g_buf`) points into
    the same object, so `recv(fd, conn->buf, ...)` reaches a later
@@ -103,18 +103,18 @@ Dataflow Labels: critical sink system (command execution): arg 0 <- network [fro
    same object. The memory reachable from a parameter (`*conn`, `conn->buf`)
    is one value on entry, which the callers' arguments fill, and a call to an
    analyzed function passes it the memory reachable from its arguments.
-3. **Seeding.** The rules turn calls and functions into initial labels: the
-   results of a call and the memory a result points to (`*getenv(...)`), the
-   memory given argument positions point to after the call (the buffers it
+3. Seeding uses the rules to turn calls and functions into initial labels:
+   the results of a call and the memory a result points to (`*getenv(...)`),
+   the memory given argument positions point to after the call (the buffers it
    fills, including buffers whose pointers were stored into that memory
    before the call, as in `wsabuf.buf = data; WSARecv(s, &wsabuf, ...)`), or
    the parameters of a function and the memory they point to. *Manual
    sources* label what is defined at an address, the memory a call argument
    points to, or a parameter.
-4. **Propagation.** A worklist algorithm computes the least fixpoint: a
+4. Propagation computes the least fixpoint with a worklist algorithm: a
    variable's labels are its initial labels joined with the labels of every
    operand of its definition. Sanitizer rules remove labels at matching calls.
-5. **Calls.** A call to a function that was analyzed uses a *summary* of that
+5. A call to a function that was analyzed uses a *summary* of that
    function for the labels of its arguments (its context): the labels the
    function returns, and the labels it writes through its pointer parameters,
    which reach the caller's buffer after the call. A pointer argument's value
@@ -128,12 +128,12 @@ Dataflow Labels: critical sink system (command execution): arg 0 <- network [fro
    its arguments into the memory its pointer arguments point to. Propagators
    from the rules add further flows for such calls (for example `strcpy`:
    argument 1 to the memory argument 0 points to and to the result).
-6. **Sinks.** Every call whose target name matches a sink rule is checked: if
+6. Every call whose target name matches a sink rule is checked: if
    the selected arguments carry labels (optionally only the labels the rule
    names), an alert is reported. Sink rules can also check the target of an
    unresolved indirect call or jump, and the address of a store or load.
-7. **Traces.** For each label of an alert, one path from its source to the
-   sink is reconstructed, across functions.
+7. For each label of an alert, the trace is one path from its source to the
+   sink, reconstructed across functions.
 
 ## Usage
 
@@ -170,9 +170,8 @@ rules it used (for stored rules: the file and when it was loaded).
 The in-app report lists at most 2000 alerts (most severe first) and says how
 many more there are; the exports contain all of them. Its Traces section stops
 after about 2 MiB of text and says how many traces it leaves out; the JSON
-export contains every trace. Warnings in the report
-name the addresses and labels involved, for example the manual sources that
-labeled nothing.
+export contains every trace. Warnings in the report name the addresses and
+labels involved, for example the manual sources that labeled nothing.
 
 *Show Report*, *Show Labels Here*, *Clear Results* and the exports read the
 stored results in a cancellable background task. *Add Source Here...* and
@@ -202,7 +201,7 @@ view changes), and *Clear Results* is one undo step.
 | `dataflow_labels.unknownCalls` | Calls to Unanalyzed Code | `propagate` | `propagate`: the result of a call to unanalyzed code gets the labels of all its arguments. `drop`: only rules label it. |
 | `dataflow_labels.unknownCallWrites` | Unanalyzed Calls Write Through Pointers | off | A call to unanalyzed code that no propagator or `args` source describes writes the memory its pointer arguments point to (except parameters declared as pointers to `const`) with the labels of all its arguments, so `custom_copy(&dst, &src)` labels `dst`. More flows, more false positives. |
 | `dataflow_labels.maxFunctions` | Maximum Functions | 5000 | Analyze at most this many functions; when there are more, the ones closest in the call graph to calls of sources and sinks are kept. |
-| `dataflow_labels.maxIterations` | Maximum Iterations | 5000000 | Stop after this many evaluations. A stopped run reports a subset of the labels a complete run would find (nothing extra, some may be missing) and says so in the report. |
+| `dataflow_labels.maxIterations` | Maximum Iterations | 5000000 | Stop after this many evaluations; what a stopped run reports is described under [Limitations](#limitations). |
 | `dataflow_labels.maxVariables` | Maximum Variables | 2000000 | Functions are admitted (closest to sources and sinks first) while their variables fit; calls to the others count as calls to unanalyzed code. |
 | `dataflow_labels.maxContexts` | Contexts per Function | 8 | Contexts summarized per function; further contexts share one merged context (more labels, never fewer). A call site whose arguments gain labels one after the other keeps using one context. |
 
@@ -243,23 +242,23 @@ schema errors name the JSON path of the problem (for example
 }
 ```
 
-* **labels**: `name` (letters, digits, spaces and `_ . : / + -`, up to 64
+* `labels`: `name` (letters, digits, spaces and `_ . : / + -`, up to 64
   characters) and `color` (`blue`, `green`, `cyan`, `red`, `magenta`,
   `yellow`, `orange`, `white`, `black` or `#rrggbb`; default `red`).
-* **sources**: `target` is `return` (default; the call's results), `args`
+* `sources`: `target` is `return` (default; the call's results), `args`
   (the memory the arguments at `indices` point to, after the call, and the
   memory after the call when memory is tracked) or `params` (parameters at
   `indices` of functions with a matching name, both the parameter and the
   memory it points to). Empty `indices` means every position.
-* **propagators**: labels of the `from` arguments (empty: all) reach the
+* `propagators`: labels of the `from` arguments (empty: all) reach the
   memory the `to` arguments point to and, with `"return": true`, the call's
   results. With `"replace": true` the results get only what the rules give
   them, not the default of *Calls to Unanalyzed Code*.
-* **sanitizers**: matching calls remove `labels` (empty: every label) from
+* `sanitizers`: matching calls remove `labels` (empty: every label) from
   their results (`"return"`, the default when no `args` are given) and from
   the memory the `args` point to after the call. A sanitizer wins over sources,
   propagators and summaries at the same call.
-* **sinks**: `kind` is `call` (default; needs `function`) or one of
+* `sinks`: `kind` is `call` (default; needs `function`) or one of
   `indirect-call`, `indirect-jump` (the target of a call or jump the analysis
   could not resolve), `store-address`, `load-address` (the address of a store
   or load: a labeled pointer or index). `params` lists the arguments to check
@@ -305,62 +304,60 @@ through `msg.msg_iov`) and the buffers that pointers loaded from it point to.
 
 ## Limitations
 
-* **Memory** is modelled per object (address-taken locals, globals, and what a
-  pointer of unknown origin points to) and flow-sensitively inside a function:
-  a use only sees writes that can execute before it. Writes never remove
-  labels (there are no strong updates), and globals are flow-insensitive (one
-  value for the whole program), as is what pointers kept in globals point to.
-  A pointer loaded from a slot whose address is not a base plus a constant
-  (`ctx->bufs[i]`) points into one object per base, and pointers loaded in a
-  cycle (`p = p->next`) each point into an object of their own. Two different
-  pointers of unknown origin are assumed not to alias, unless *Track Labels
-  Through Aliased Memory* is on; then data stored through one reaches loads
-  through the other, and calls whose arguments point into such memory, later
-  in the function (more flows, more false positives). The memory reachable
-  from a parameter is one value: a callee that writes `conn->buf` labels what
-  the caller's argument points to. In a function with very many paths through
-  its control flow graph (more than a fixed budget of searches can order), the
-  remaining memory accesses are ordered flow-insensitively (more labels, never
-  fewer); the report says when that happened.
-* **Pointers**: a pointer's value and the memory it points to are kept apart;
-  passing the pointer to a call, returning it or storing it passes both.
-  Without *Propagate Through Addresses*, a load only gets the labels of the
-  memory it reads.
-* **Calls**: only calls the rules can write through (and calls to analyzed
-  functions) write memory; any other call to unanalyzed code only labels its
-  result (with `propagate`), unless *Unanalyzed Calls Write Through Pointers*
-  is on. A run limited to one function (*Run Propagation from This Function*)
+* Memory is tracked per object and flow-sensitively inside a function (a use
+  sees only the writes that can execute before it), but writes never remove
+  labels: there are no strong updates. Globals are flow-insensitive: every
+  read of a global sees every write to it. A pointer loaded from a slot whose
+  address is not a base plus a constant (`ctx->bufs[i]`) points into one
+  object per base, and pointers loaded in a cycle (`p = p->next`) each point
+  into an object of their own. Two different pointers of unknown origin are
+  assumed not to alias, unless *Track Labels Through Aliased Memory* is on;
+  then data stored through one reaches loads through the other, and calls
+  whose arguments point into such memory, later in the function (more flows,
+  more false positives). A callee that writes `conn->buf` labels what the
+  caller's argument points to. In a function with very many paths through its
+  control flow graph (more than a fixed budget of searches can order), the
+  remaining memory accesses are ordered flow-insensitively, which can add
+  labels but never removes any.
+* Passing a pointer to a call, returning it or storing it passes both its
+  value and the memory it points to. Without *Propagate Through Addresses*, a
+  load gets only the labels of the memory it reads.
+* Only calls the rules can write through (and calls to analyzed functions)
+  write memory; any other call to unanalyzed code only labels its result
+  (with `propagate`), unless *Unanalyzed Calls Write Through Pointers* is on.
+  A run limited to one function (*Run Propagation from This Function*)
   analyzes only that function and its callees, so labels that its callers
-  pass in are missing unless its parameters are sources. Indirect calls whose target Binary Ninja does not
-  know count as calls to unanalyzed code; a sink rule of kind `indirect-call`
-  or a manual sink can still check them. Switch tables (`MLIL_JUMP_TO`) are
-  not checked by `indirect-jump` rules.
-* **Implicit flows** (labels that influence only a branch condition) are not
-  tracked, and sanitizers are not path-sensitive (a check on one branch does
-  not clean the other).
-* **Variables** are identified by function, Binary Ninja variable identity and
+  pass in are missing unless its parameters are sources. Indirect calls whose
+  target Binary Ninja does not know count as calls to unanalyzed code; a sink
+  rule of kind `indirect-call` or a manual sink can still check them. Switch
+  tables (`MLIL_JUMP_TO`) are not checked by `indirect-jump` rules.
+* Implicit flows (labels that influence only a branch condition) are not
+  tracked, and sanitizers are not path-sensitive: a check on one branch does
+  not clean the other.
+* Variables are identified by function, Binary Ninja variable identity and
   SSA version; two different variables with the same name get distinct names
   (`name~2`).
-* **Context merging**: beyond *Contexts per Function*, contexts share one
-  merged summary, which can attribute labels from one caller to another.
-* **Budgets**: when *Maximum Iterations* is reached, the reported labels are a
-  subset of those of a complete run (nothing extra, some may be missing); when
-  *Maximum Variables* or *Maximum Functions* leaves functions out, calls to
-  them count as calls to unanalyzed code. The report lists every such cut. A
-  cancelled run stores nothing and leaves the previous results in place.
-* **Traces** show one path per label (there may be others), with at most 64
+* Beyond *Contexts per Function*, contexts share one merged summary, which can
+  attribute labels from one caller to another.
+* When *Maximum Iterations* is reached, the reported labels are a subset of
+  those of a complete run (nothing extra, some may be missing). When *Maximum
+  Variables* or *Maximum Functions* leaves functions out, calls to them count
+  as calls to unanalyzed code. A cancelled run stores nothing and leaves the
+  previous results in place.
+* A trace shows one path per label (there may be others), with at most 64
   steps. Only the first 5000 alerts of a run are traced, and at most 4 labels
   per alert; a run keeps at most 4000000 provenance records, and traces
-  through label gains past that end early. The report says when any of this
-  happened.
+  through label gains past that end early.
 * At most 250000 labeled variables, 250000 annotations and 100000 alerts (the
   most severe ones) are kept per run, and the annotations of a run are kept
   within 24 MiB of stored text (later instructions are not annotated). Stored
   results larger than 48 MiB are reduced so they can be read back: traces
   first, then the stored list of labeled variables, and as a last resort the
   least severe alerts. The annotations are never dropped from the stored
-  results, because they record what the run changed in the view. The report
-  says when any of this happened.
+  results, because they record what the run changed in the view.
+
+The report says whenever a run used the flow-insensitive ordering, hit one of
+the budgets, or cut traces or stored results as described above.
 
 ## Exported JSON
 
@@ -450,10 +447,9 @@ textbook worklist formulation of a forward data-flow analysis. The built-in
 rules were written for this extension from the documented prototypes of the
 library and system functions they name (C runtime, POSIX, Win32, OpenSSL and
 others); they are not taken from the rule sets or configuration files of
-these projects. Dataflow Labels
-is a modest, independent helper that covers a part of what these tools do,
-and it is not affiliated with or endorsed by these projects, their authors or
-Vector 35.
+these projects. Dataflow Labels is a modest, independent helper that covers a
+part of what these tools do, and it is not affiliated with or endorsed by
+these projects, their authors or Vector 35.
 
 ## Development
 
