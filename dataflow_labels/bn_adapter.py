@@ -154,7 +154,7 @@ RULES_ORIGIN_KEY = "dataflow_labels.rules_origin"
 MANUAL_KEY = "dataflow_labels.manual_sources"
 MANUAL_SINKS_KEY = "dataflow_labels.manual_sinks"
 TAG_TYPE_NAME = "Dataflow Labels"
-TAG_ICON = "🏷"
+TAG_ICON = "\U0001F3F7"
 
 _SET_VAR_OPS = frozenset(
     {

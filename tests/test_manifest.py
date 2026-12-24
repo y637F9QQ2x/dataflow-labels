@@ -151,7 +151,7 @@ def test_author_dependencies_and_minimum_version(manifest):
 
 def test_manifest_file_encoding():
     raw = _read("plugin.json")
-    assert not raw.startswith("﻿") and raw.endswith("\n") and "\r" not in raw
+    assert not raw.startswith("\ufeff") and raw.endswith("\n") and "\r" not in raw
     json.loads(raw)
 
 

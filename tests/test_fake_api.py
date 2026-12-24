@@ -131,7 +131,7 @@ def test_interaction_and_tasks():
     bn.queue_answers("get_text_line_input", "abc")
     assert bn.get_text_line_input("p", "t") == b"abc" and bn.get_text_line_input("p", "t") is None
     with pytest.raises(UnicodeEncodeError):
-        bn.get_choice_input("p", "t", ["€一"])
+        bn.get_choice_input("p", "t", ["\u20ac\u4e00"])
     assert bn.show_message_box("t", "x", bn.MessageBoxButtonSet.YesNoButtonSet) == bn.MessageBoxButtonResult.NoButton
     bn.show_plain_text_report("t", "c")
     assert bn.reports[-1]["kind"] == "text"

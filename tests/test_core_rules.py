@@ -219,7 +219,7 @@ def test_parse_errors_name_the_location(document, path):
         '{"version": 1.0}',
         '{"version": NaN}',
         '{"version": 1, "labels": [' * 40 + "]" * 40 + "}",
-        "﻿",
+        "\ufeff",
         "[1, 2",
     ],
 )

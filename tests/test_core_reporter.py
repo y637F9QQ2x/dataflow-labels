@@ -202,7 +202,7 @@ def _random_alert(rng: random.Random) -> SinkAlert:
         func,
         rng.randrange(2**64),
         rng.choice([None, 0, 2**64 - 1, 0x1234]),
-        rng.choice(["", "system", "__imp_recv@16", "a b", "名前"]),
+        rng.choice(["", "system", "__imp_recv@16", "a b", "\u540d\u524d"]),
         args,
         [SSAVar(func, "out", 1)] if rng.random() < 0.5 else [],
         memory_var(func, rng.randrange(9)) if rng.random() < 0.5 else None,
